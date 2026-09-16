@@ -10,15 +10,94 @@ import {
   insertCandidate,
   insertUserMessage,
   selectCandidate,
+  unselectCandidate,
   dismissPendingCandidates,
 } from '../db.js';
 import { conversationLog } from '../debug.js';
 import { buildSystemPrompt, buildRoomTranscript, chatCompletion } from '../openrouter.js';
+import {
+  beginConversationTurn,
+  endConversationTurn,
+  isConversationBusy,
+} from '../locks.js';
 
 const router = Router({ mergeParams: true });
 
-/** In-process lock so concurrent POST /turns can't bypass the pending guard. */
-const turnsInFlight = new Set();
+function pendingFromRound(round) {
+  return round.filter((c) => c.status === 'pending');
+}
+
+function busyPayload() {
+  return {
+    error:
+      'Ya hay un turno en curso en esta sala. Espera a que terminen los sofistas.',
+  };
+}
+
+function requireIdle(conversationId, res) {
+  if (!isConversationBusy(conversationId)) return false;
+  res.status(409).json(busyPayload());
+  return true;
+}
+
+function completeMentor(conversation, history, conversationId, userMessage, mentor) {
+  const system = buildSystemPrompt({
+    mentorName: mentor.name,
+    language: conversation.language,
+  });
+  const transcript = buildRoomTranscript(history);
+  conversationLog(conversationId, 'mentor.request', {
+    mentorId: mentor.id,
+    mentorName: mentor.name,
+    modelId: mentor.model_id,
+    userMessageId: userMessage.id,
+    system,
+    transcript,
+  });
+  const started = Date.now();
+  return chatCompletion({
+    model: mentor.model_id,
+    mentorName: mentor.name,
+    language: conversation.language,
+    messages: history,
+  }).then((text) => {
+    conversationLog(conversationId, 'mentor.response', {
+      mentorId: mentor.id,
+      mentorName: mentor.name,
+      modelId: mentor.model_id,
+      ms: Date.now() - started,
+      chars: text.length,
+      content: text,
+    });
+    return { mentor, text };
+  });
+}
+
+async function fanOutMentors(mentors, conversation, history, conversationId, userMessage) {
+  let results = await Promise.allSettled(
+    mentors.map((mentor) =>
+      completeMentor(conversation, history, conversationId, userMessage, mentor)
+    )
+  );
+  results = await Promise.all(
+    results.map(async (result, index) => {
+      if (result.status === 'fulfilled') return result;
+      try {
+        const value = await completeMentor(
+          conversation,
+          history,
+          conversationId,
+          userMessage,
+          mentors[index]
+        );
+        return { status: 'fulfilled', value };
+      } catch (reason) {
+        return { status: 'rejected', reason };
+      }
+    })
+  );
+  return results;
+}
 
 router.post('/turns', async (req, res) => {
   const conversationId = Number(req.params.id);
@@ -39,48 +118,40 @@ router.post('/turns', async (req, res) => {
       return res.status(400).json({ error: 'El mensaje no puede estar vacío' });
     }
 
-    if (turnsInFlight.has(conversationId)) {
+    if (!beginConversationTurn(conversationId)) {
       conversationLog(conversationId, 'turn.rejected', {
         reason: 'turn_in_flight',
       });
-      return res.status(409).json({
-        error:
-          'Ya hay un turno en curso en esta sala. Espera a que terminen los mentores.',
-      });
+      return res.status(409).json(busyPayload());
     }
 
-    const openChoices = countOpenRoundChoices(conversationId);
-    const existingRound = getRoundCandidates(conversationId);
-    if (openChoices > 0) {
-      conversationLog(conversationId, 'turn.rejected', {
-        reason: 'open_round',
-        openChoices,
-      });
-      return res.status(409).json({
-        error:
-          'Hay opiniones por revisar. Elige las que quieras o pulsa Continuar sin elegir más.',
-        roundCandidates: existingRound,
-        pendingCandidates: existingRound.filter(
-          (c) => c.status === 'pending' || c.status === 'rejected'
-        ),
-      });
-    }
-
-    const mentors = getMentors(conversationId);
-    if (mentors.length === 0) {
-      conversationLog(conversationId, 'turn.rejected', {
-        reason: 'no_mentors',
-      });
-      return res
-        .status(400)
-        .json({ error: 'Agrega al menos un mentor a la sala' });
-    }
-
-    turnsInFlight.add(conversationId);
-
-    let userMessage;
     try {
-      userMessage = insertUserMessage(conversationId, content);
+      const openChoices = countOpenRoundChoices(conversationId);
+      const existingRound = getRoundCandidates(conversationId);
+      if (openChoices > 0) {
+        conversationLog(conversationId, 'turn.rejected', {
+          reason: 'open_round',
+          openChoices,
+        });
+        return res.status(409).json({
+          error:
+            'Hay opiniones por revisar. Elige las que quieras o pulsa Continuar sin elegir más.',
+          roundCandidates: existingRound,
+          pendingCandidates: pendingFromRound(existingRound),
+        });
+      }
+
+      const mentors = getMentors(conversationId);
+      if (mentors.length === 0) {
+        conversationLog(conversationId, 'turn.rejected', {
+          reason: 'no_mentors',
+        });
+        return res
+          .status(400)
+          .json({ error: 'Agrega al menos un sofista a la sala' });
+      }
+
+      const userMessage = insertUserMessage(conversationId, content);
       const history = getMessages(conversationId);
 
       conversationLog(conversationId, 'turn.started', {
@@ -96,39 +167,27 @@ router.post('/turns', async (req, res) => {
         language: conversation.language,
       });
 
-      const results = await Promise.allSettled(
-        mentors.map((mentor) => {
-          const system = buildSystemPrompt({
-            mentorName: mentor.name,
-            language: conversation.language,
-          });
-          const transcript = buildRoomTranscript(history);
-          conversationLog(conversationId, 'mentor.request', {
-            mentorId: mentor.id,
-            mentorName: mentor.name,
-            modelId: mentor.model_id,
-            userMessageId: userMessage.id,
-            system,
-            transcript,
-          });
-          const started = Date.now();
-          return chatCompletion({
-            model: mentor.model_id,
-            mentorName: mentor.name,
-            language: conversation.language,
-            messages: history,
-          }).then((text) => {
-            conversationLog(conversationId, 'mentor.response', {
-              mentorId: mentor.id,
-              mentorName: mentor.name,
-              modelId: mentor.model_id,
-              ms: Date.now() - started,
-              chars: text.length,
-              content: text,
-            });
-            return { mentor, text };
-          });
-        })
+      const results = await fanOutMentors(
+        mentors,
+        conversation,
+        history,
+        conversationId,
+        userMessage
+      );
+
+      const still = getConversation(conversationId);
+      if (!still) {
+        conversationLog(conversationId, 'turn.aborted', {
+          reason: 'conversation_deleted',
+          userMessageId: userMessage.id,
+        });
+        return res.status(410).json({
+          error: 'La sala se eliminó mientras los sofistas respondían.',
+        });
+      }
+
+      const currentMentorIds = new Set(
+        getMentors(conversationId).map((m) => m.id)
       );
 
       const candidates = [];
@@ -136,21 +195,7 @@ router.post('/turns', async (req, res) => {
 
       results.forEach((result, index) => {
         const mentor = mentors[index];
-        if (result.status === 'fulfilled') {
-          const candidate = insertCandidate({
-            conversationId,
-            userMessageId: userMessage.id,
-            mentorId: mentor.id,
-            content: result.value.text,
-          });
-          candidates.push(candidate);
-          conversationLog(conversationId, 'candidate.created', {
-            candidateId: candidate.id,
-            mentorId: mentor.id,
-            mentorName: mentor.name,
-            modelId: mentor.model_id,
-          });
-        } else {
+        if (result.status !== 'fulfilled') {
           const error = result.reason?.message || String(result.reason);
           errors.push({
             mentor_id: mentor.id,
@@ -164,6 +209,42 @@ router.post('/turns', async (req, res) => {
             modelId: mentor.model_id,
             error,
           });
+          return;
+        }
+        if (!currentMentorIds.has(mentor.id)) {
+          errors.push({
+            mentor_id: mentor.id,
+            mentor_name: mentor.name,
+            model_id: mentor.model_id,
+            error: 'El sofista cambió durante el turno',
+          });
+          return;
+        }
+        try {
+          const candidate = insertCandidate({
+            conversationId,
+            userMessageId: userMessage.id,
+            mentorId: mentor.id,
+            content: result.value.text,
+          });
+          candidates.push(candidate);
+          conversationLog(conversationId, 'candidate.created', {
+            candidateId: candidate.id,
+            mentorId: mentor.id,
+            mentorName: mentor.name,
+            modelId: mentor.model_id,
+          });
+        } catch (err) {
+          errors.push({
+            mentor_id: mentor.id,
+            mentor_name: mentor.name,
+            model_id: mentor.model_id,
+            error: err.message,
+          });
+          conversationLog(conversationId, 'candidate.insert_failed', {
+            mentorId: mentor.id,
+            error: err.message,
+          });
         }
       });
 
@@ -176,7 +257,7 @@ router.post('/turns', async (req, res) => {
         });
         return res.status(502).json({
           error:
-            'Ningún mentor respondió. Tu mensaje no se guardó; puedes reintentar.',
+            'Ningún sofista respondió. Tu mensaje no se guardó; puedes reintentar.',
           errors,
         });
       }
@@ -194,21 +275,23 @@ router.post('/turns', async (req, res) => {
         errors,
       });
     } finally {
-      turnsInFlight.delete(conversationId);
+      endConversationTurn(conversationId);
     }
   } catch (err) {
-    turnsInFlight.delete(conversationId);
     conversationLog(conversationId, 'turn.error', {
       error: err.message,
       status: err.status || 500,
     });
-    res.status(err.status || 500).json({ error: err.message });
+    if (!res.headersSent) {
+      res.status(err.status || 500).json({ error: err.message });
+    }
   }
 });
 
 router.post('/select', (req, res) => {
   const conversationId = Number(req.params.id);
   try {
+    if (requireIdle(conversationId, res)) return;
     const conversation = getConversation(conversationId);
     if (!conversation) {
       conversationLog(conversationId, 'select.rejected', {
@@ -242,9 +325,7 @@ router.post('/select', (req, res) => {
       mentorName: result.candidate.mentor_name,
       messageId: result.message.id,
       content: result.message.content,
-      remainingPending: result.roundCandidates.filter(
-        (c) => c.status === 'pending' || c.status === 'rejected'
-      ).length,
+      remainingPending: pendingFromRound(result.roundCandidates).length,
     });
 
     res.json({
@@ -252,9 +333,7 @@ router.post('/select', (req, res) => {
       candidate: result.candidate,
       messages: getMessages(conversationId),
       roundCandidates: result.roundCandidates,
-      pendingCandidates: result.roundCandidates.filter(
-        (c) => c.status === 'pending' || c.status === 'rejected'
-      ),
+      pendingCandidates: pendingFromRound(result.roundCandidates),
       discardedCandidates: getDiscardedCandidates(conversationId),
     });
   } catch (err) {
@@ -263,9 +342,60 @@ router.post('/select', (req, res) => {
   }
 });
 
+router.post('/unselect', (req, res) => {
+  const conversationId = Number(req.params.id);
+  try {
+    if (requireIdle(conversationId, res)) return;
+    const conversation = getConversation(conversationId);
+    if (!conversation) {
+      conversationLog(conversationId, 'unselect.rejected', {
+        reason: 'not_found',
+      });
+      return res.status(404).json({ error: 'Conversación no encontrada' });
+    }
+
+    const candidateId = Number(req.body?.candidate_id);
+    if (!candidateId) {
+      conversationLog(conversationId, 'unselect.rejected', {
+        reason: 'missing_candidate_id',
+      });
+      return res.status(400).json({ error: 'candidate_id es obligatorio' });
+    }
+
+    conversationLog(conversationId, 'unselect.requested', { candidateId });
+
+    const result = unselectCandidate(candidateId, conversationId);
+    if (!result) {
+      conversationLog(conversationId, 'unselect.rejected', {
+        reason: 'candidate_not_found',
+        candidateId,
+      });
+      return res.status(404).json({ error: 'Candidata no encontrada' });
+    }
+
+    conversationLog(conversationId, 'unselect.committed', {
+      candidateId: result.candidate.id,
+      mentorId: result.candidate.mentor_id,
+      mentorName: result.candidate.mentor_name,
+    });
+
+    res.json({
+      candidate: result.candidate,
+      messages: result.messages,
+      roundCandidates: result.roundCandidates,
+      pendingCandidates: pendingFromRound(result.roundCandidates),
+      discardedCandidates: getDiscardedCandidates(conversationId),
+    });
+  } catch (err) {
+    conversationLog(conversationId, 'unselect.error', { error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
 router.post('/dismiss', (req, res) => {
   const conversationId = Number(req.params.id);
   try {
+    if (requireIdle(conversationId, res)) return;
     const conversation = getConversation(conversationId);
     if (!conversation) {
       conversationLog(conversationId, 'dismiss.rejected', {
@@ -282,6 +412,7 @@ router.post('/dismiss', (req, res) => {
 
     res.json({
       rejected: result.rejected,
+      dismissed: result.dismissed,
       roundCandidates: [],
       pendingCandidates: [],
       discardedCandidates: getDiscardedCandidates(conversationId),

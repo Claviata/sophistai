@@ -1,0 +1,21 @@
+name: Idea
+description: Propón una mejora
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Qué quieres lograr
+      description: La situación en la que te haría falta.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Cómo lo imaginas
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Colaboración
+      options:
+        - label: Me gustaría programarlo

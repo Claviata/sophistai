@@ -1,0 +1,41 @@
+name: Error
+description: Algo no funciona como debería
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: No pegues API keys ni conversaciones privadas. Los registros de `data/logs/` contienen el texto completo de tus salas.
+  - type: textarea
+    id: what
+    attributes:
+      label: Qué pasa
+      description: Qué esperabas y qué ocurrió.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Cómo repetirlo
+      placeholder: |
+        1. Abro una sala con dos sofistas
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Sistema, navegador y versión de Node
+      placeholder: Ubuntu 24.04, Firefox, Node 22.12
+    validations:
+      required: true
+  - type: input
+    id: models
+    attributes:
+      label: Modelos en la mesa
+      description: Si el error tiene que ver con las respuestas.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Mensaje de error
+      description: Lo que aparece en pantalla o en la consola.
+      render: text

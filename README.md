@@ -122,12 +122,10 @@ npm run dev   # recarga el servidor y la interfaz al guardar
 npm test      # ejecuta los tests, sin gastar saldo
 ```
 
-- Para un error o una propuesta, abre un [issue](https://github.com/Claviata/sophistai/issues). Si el cambio es grande, conversémoslo ahí antes de escribir código.
-- Haz pull requests pequeños, sobre una sola cosa, y añade un test si cambias el comportamiento del servidor.
-- Si encuentras un fallo de seguridad, no abras un issue: [repórtalo en privado](https://github.com/Claviata/sophistai/security/advisories/new).
+Empieza por la [guía para contribuir](CONTRIBUTING.md). Si encuentras un fallo de seguridad, no abras un issue: sigue la [política de seguridad](SECURITY.md). En este proyecto rige un [código de conducta](CODE_OF_CONDUCT.md).
 
 El servidor usa Express y SQLite; la interfaz es HTML, CSS y JavaScript, sin framework ni compilación.
 
 ## Licencia
 
-[MIT](LICENSE) © [Claviata](https://github.com/Claviata). La tipografía [Carlito](https://fonts.google.com/specimen/Carlito) se distribuye con la licencia SIL Open Font License.
+[MIT](LICENSE) © [Claviata](https://github.com/Claviata). La tipografía [Carlito](https://fonts.google.com/specimen/Carlito) se distribuye con su propia licencia, la [SIL Open Font License](public/fonts/OFL.txt).

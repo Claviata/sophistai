@@ -8,39 +8,57 @@
   </head>
   <body>
     <!--
-      THESIS: A local mentor council that wears the LLM chat shell people already know, and refuses the centered card-page, pill chrome, and serif marketing of the previous UI.
-      OWN-WORLD: Light paper — canvas #fff, sidebar #f3f3f3, hairline #e6e6e6/#d8d8d8, type and actions #555 not black; 1px borders; radius 0; system-ui.
-      STORY: Sit down, open a sala, pick models, send; choose which opinions enter the thread without learning a new product.
-      FIRST VIEWPORT: Full-height two columns — ~260px sidebar (Nueva, Buscar, salas, API key) and a canvas whose empty state is the wordmark plus a sticky composer; primary action is the composer.
-      FORM: Canon ChatGPT/Claude topology, light gray paper, hard edges; no concept-seed (canon path).
-      FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md
+      One axis. The thread sits between two panels of equal width; every head has
+      a slot, a centered title and a slot, so the titles stay on the axis whether
+      the panels are open or not.
+      One device: names on a line. A name centered on a hairline opens an opinion
+      or a section; a row of nodes on a line is the table (hollow: undecided,
+      filled: chosen, thick stretch: the one being read).
+      Light paper, dark gray instead of black, square corners, no boxes around
+      text, color only for what destroys or fails.
     -->
     <div id="app" class="app">
       <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
       <aside class="sidebar" id="sidebar">
-        <div class="sidebar-brand">
+        <div class="head">
+          <span></span>
           <p class="wordmark" lang="el">σοφισταί</p>
           <button
             type="button"
-            class="btn ghost icon-only"
+            class="btn plain icon-only"
             id="btn-collapse"
             aria-label="Ocultar salas"
           >
             <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M3 3h10v10H3zM6.5 3v10" />
+              <path d="M2.5 3h11v10h-11zM6.5 3v10" />
             </svg>
           </button>
         </div>
         <div class="sidebar-head">
-          <button type="button" class="btn primary btn-block" id="btn-new">
-            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 3v10M3 8h10" />
-            </svg>
-            Nueva
-          </button>
-          <button type="button" class="btn ghost btn-block" id="btn-new-school">
-            Nueva escuela
-          </button>
+          <div class="pair">
+            <button
+              type="button"
+              class="btn ghost"
+              id="btn-new"
+              aria-label="Nueva sala"
+            >
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+              Sala
+            </button>
+            <button
+              type="button"
+              class="btn ghost"
+              id="btn-new-school"
+              aria-label="Nueva escuela"
+            >
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+              Escuela
+            </button>
+          </div>
           <label class="sidebar-search">
             <span class="sr-only">Buscar</span>
             <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -57,8 +75,20 @@
         </div>
         <nav class="sala-nav" id="sala-nav" aria-label="Salas"></nav>
         <div class="sidebar-foot">
-          <button type="button" class="btn ghost btn-block" id="btn-settings">
+          <button type="button" class="btn plain" id="btn-settings">
             API key
+          </button>
+          <button
+            type="button"
+            class="btn plain"
+            id="btn-guide"
+            aria-label="Cómo se usa Sophistaí"
+            title="Cómo se usa Sophistaí"
+          >
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" />
+              <path d="M6.2 6.4a1.8 1.8 0 1 1 2.7 1.55c-.6.35-.9.75-.9 1.4M8 11.4h.01" />
+            </svg>
           </button>
         </div>
       </aside>
@@ -66,26 +96,53 @@
         <main id="main"></main>
       </div>
       <aside class="params" id="params" aria-label="Parámetros">
-        <div class="params-head">
-          <p class="params-title">Parámetros</p>
+        <div class="head">
           <button
             type="button"
-            class="btn ghost icon-only"
+            class="btn plain icon-only"
             id="btn-params-collapse"
             aria-label="Ocultar parámetros"
           >
             <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M4 2v12M2 7h4M8 2v12M6 10h4M12 2v12M10 5h4" />
+              <path d="M2.5 3h11v10h-11zM9.5 3v10" />
             </svg>
           </button>
+          <p class="head-title">Parámetros</p>
         </div>
         <div class="params-body" id="params-body"></div>
       </aside>
     </div>
 
-    <dialog id="key-dialog">
+    <dialog id="guide-dialog" closedby="any" aria-labelledby="guide-title">
+      <div class="dialog-body">
+        <header class="guide-head">
+          <h1 id="guide-title">Isagogé: cómo se usa</h1>
+          <button
+            type="button"
+            class="btn plain icon-only"
+            id="guide-close"
+            aria-label="Cerrar"
+          >
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </header>
+        <div class="guide-steps" id="guide-steps"></div>
+        <nav class="seats guide-progress" id="guide-progress" aria-label="Pasos"></nav>
+        <p class="sr-only" id="guide-status" role="status"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="guide-back">Anterior</button>
+          <button type="button" class="btn primary" id="guide-next" autofocus>
+            Siguiente
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="key-dialog" aria-labelledby="key-title">
       <form method="dialog" id="key-form" class="dialog-body">
-        <h2>API key</h2>
+        <h2 id="key-title">API key</h2>
         <p class="muted">
           Se guarda en <code>.env</code> del proyecto, no en la base de datos.
         </p>
@@ -100,14 +157,17 @@
             required
           />
         </label>
+        <p class="error" id="key-error" role="alert" hidden></p>
         <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="key-cancel">
+            Cancelar
+          </button>
           <button type="submit" class="btn primary" value="save">Guardar</button>
         </div>
-        <p class="error" id="key-error" hidden></p>
       </form>
     </dialog>
 
-    <dialog id="models-dialog">
+    <dialog id="models-dialog" aria-labelledby="models-title">
       <div class="dialog-body models-dialog">
         <h2 id="models-title">Modelos</h2>
         <p class="muted" id="models-copy">
@@ -117,9 +177,10 @@
           type="search"
           id="models-search"
           placeholder="Buscar"
+          aria-label="Buscar modelos"
           autocomplete="off"
         />
-        <div id="models-status" class="muted"></div>
+        <p id="models-status" class="muted" role="status"></p>
         <div id="models-list" class="models-list" role="list"></div>
         <div class="dialog-actions">
           <button type="button" class="btn ghost" id="models-cancel">
@@ -132,12 +193,14 @@
       </div>
     </dialog>
 
-    <dialog id="delete-dialog">
+    <dialog id="delete-dialog" aria-labelledby="delete-title">
       <form method="dialog" id="delete-form" class="dialog-body">
-        <h2>¿Eliminar?</h2>
+        <h2 id="delete-title">¿Eliminar?</h2>
         <p class="muted" id="delete-copy"></p>
         <div class="dialog-actions">
-          <button type="submit" class="btn ghost" value="cancel">Cancelar</button>
+          <button type="submit" class="btn ghost" value="cancel" autofocus>
+            Cancelar
+          </button>
           <button type="submit" class="btn danger" value="delete">Eliminar</button>
         </div>
       </form>
@@ -166,7 +229,7 @@
         <div class="dialog-actions">
           <button
             type="button"
-            class="btn danger dialog-aside"
+            class="btn danger"
             id="school-delete"
           >
             Eliminar
@@ -183,24 +246,38 @@
       <form method="dialog" id="notebook-form" class="dialog-body">
         <h2 id="notebook-title">Hypomnémata</h2>
         <p class="muted" id="notebook-copy"></p>
-        <label>
-          Versión
-          <select id="notebook-history"></select>
+        <div class="pair">
+          <label>
+            Nota
+            <select id="notebook-note"></select>
+          </label>
+          <label>
+            Versión
+            <select id="notebook-history"></select>
+          </label>
+        </div>
+        <label id="notebook-new" hidden>
+          Título
+          <input type="text" id="notebook-name" maxlength="80" autocomplete="off" />
         </label>
         <textarea
           id="notebook-content"
           rows="16"
-          aria-label="Contenido del cuaderno"
-          placeholder="El cuaderno está en blanco. Escribe tú o deja que lo haga el escribano."
+          aria-label="Contenido de la nota"
+          placeholder="Markdown. Enlaza otra nota con [[su título]]."
         ></textarea>
+        <p class="note-links" id="notebook-links"></p>
         <p class="muted" id="notebook-message" role="status"></p>
         <div class="dialog-actions">
-          <a class="btn ghost dialog-aside" id="notebook-download" download>
-            AGENTS.md
-          </a>
+          <button type="button" class="btn ghost" id="notebook-delete">
+            Eliminar nota
+          </button>
           <button type="button" class="btn ghost" id="notebook-update">
             Llamar al escribano
           </button>
+          <a class="btn ghost" id="notebook-download" download>AGENTS.md</a>
+        </div>
+        <div class="dialog-actions">
           <button type="submit" class="btn ghost" value="cancel">Cerrar</button>
           <button type="submit" class="btn primary" value="save">Guardar</button>
         </div>
@@ -211,26 +288,28 @@
       <div class="dialog-body">
         <h2 id="organon-title">Órganon</h2>
         <p class="muted">
-          Los instrumentos de los sofistas: servidores MCP que pueden consultar
-          antes de opinar. De entrada solo usan las herramientas de lectura.
-          Marca las que hacen cambios con cuidado: cada sofista puede ejecutarlas
-          por su cuenta, incluso si luego descartas su opinión.
+          Los instrumentos de los sofistas: servidores MCP que consultan antes de
+          opinar. De entrada solo leen. Si marcas una herramienta que hace
+          cambios, cada sofista puede ejecutarla por su cuenta, incluso si luego
+          descartas su opinión.
         </p>
         <p class="error" id="organon-message" role="status" hidden></p>
         <div id="organon-list" class="organon-list"></div>
         <form id="organon-form" class="organon-form">
-          <h3>Añadir servidor</h3>
-          <label>
-            Nombre
-            <input type="text" name="name" autocomplete="off" required />
-          </label>
-          <label>
-            Conexión
-            <select name="kind">
-              <option value="http">Remoto (URL)</option>
-              <option value="stdio">Local (comando)</option>
-            </select>
-          </label>
+          <h3 class="wired">Añadir servidor</h3>
+          <div class="pair">
+            <label>
+              Nombre
+              <input type="text" name="name" autocomplete="off" required />
+            </label>
+            <label>
+              Conexión
+              <select name="kind">
+                <option value="http">Remoto (URL)</option>
+                <option value="stdio">Local (comando)</option>
+              </select>
+            </label>
+          </div>
           <div class="organon-kind" data-kind="http">
             <label>
               URL

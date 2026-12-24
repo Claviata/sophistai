@@ -1,15 +1,29 @@
+import path from 'node:path';
 import { Router } from 'express';
 import {
   getConversation,
-  getMemory,
   getProject,
-  listMemoryRevisions,
+  listNoteRevisions,
   memoryScope,
-  saveMemory,
 } from '../db.js';
+import { rootDir } from '../env.js';
+import {
+  findNote,
+  listNotes,
+  noteTitle,
+  relatedNotes,
+  saveNote,
+  trashNote,
+  vaultPath,
+} from '../notes.js';
 import { runScribe, scribeStatus } from '../scribe.js';
 
 const router = Router({ mergeParams: true });
+const CHANGED = {
+  error:
+    'La nota cambió mientras la editabas. Copia tus cambios y vuelve a abrirla.',
+};
+const NOT_FOUND = { error: 'Nota no encontrada' };
 
 router.use((req, res, next) => {
   const conversation = getConversation(Number(req.params.id));
@@ -24,8 +38,23 @@ router.use((req, res, next) => {
 function memoryPayload(scope) {
   return {
     scope: scope.kind,
-    memory: getMemory(scope),
+    folder: path.relative(rootDir, vaultPath(scope)),
+    notes: listNotes(scope).map(({ title, updated_at }) => ({ title, updated_at })),
     scribe: { model_id: scope.scribeModelId, ...scribeStatus(scope) },
+  };
+}
+
+function notePayload(scope, note) {
+  const { title, content, version, updated_at } = note;
+  return {
+    note: {
+      title,
+      content,
+      version,
+      updated_at,
+      ...relatedNotes(listNotes(scope), note),
+    },
+    revisions: listNoteRevisions(scope, title),
   };
 }
 
@@ -33,34 +62,50 @@ router.get('/', (_req, res) => {
   res.json(memoryPayload(res.locals.scope));
 });
 
-router.put('/', (req, res) => {
+router.get('/notes/:title', (req, res) => {
   const { scope } = res.locals;
-  const saved = saveMemory(scope, {
+  const note = findNote(listNotes(scope), req.params.title);
+  if (!note) return res.status(404).json(NOT_FOUND);
+  res.json(notePayload(scope, note));
+});
+
+router.put('/notes/:title', (req, res) => {
+  const { scope } = res.locals;
+  const title = noteTitle(req.params.title);
+  if (!title) {
+    return res.status(400).json({ error: 'Ponle un título a la nota' });
+  }
+  const saved = saveNote(scope, title, {
     content: String(req.body?.content ?? '').trim(),
     author: 'user',
-    baseRevisionId: req.body?.base_revision_id ?? null,
+    baseVersion: req.body?.version ?? null,
   });
   if (!saved) {
-    return res.status(409).json({
-      error:
-        'El escribano actualizó el cuaderno mientras lo editabas. Copia tus cambios y vuelve a abrirlo.',
-    });
+    return res.status(409).json(
+      req.body?.version
+        ? CHANGED
+        : { error: `Ya existe una nota llamada «${title}»` }
+    );
   }
-  res.json(memoryPayload(scope));
+  res.json(notePayload(scope, saved));
 });
 
-router.get('/revisions', (_req, res) => {
-  res.json({ revisions: listMemoryRevisions(res.locals.scope) });
+router.delete('/notes/:title', (req, res) => {
+  const note = findNote(listNotes(res.locals.scope), req.params.title);
+  if (!note) return res.status(404).json(NOT_FOUND);
+  trashNote(note);
+  res.json({ ok: true });
 });
 
+/** All the notes in one file, for other tools. */
 router.get('/AGENTS.md', (_req, res) => {
   const { conversation, scope } = res.locals;
   const project =
     scope.kind === 'project' ? getProject(conversation.project_id) : null;
   const sections = [
-    `# ${project?.name || conversation.title}`,
+    `# ${scope.name}`,
     project?.instructions,
-    getMemory(scope)?.content,
+    ...listNotes(scope).map((note) => `## ${note.title}\n\n${note.content}`),
   ];
   res.attachment('AGENTS.md').type('text/markdown');
   res.send(`${sections.filter(Boolean).join('\n\n')}\n`);

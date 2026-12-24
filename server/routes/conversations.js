@@ -19,6 +19,7 @@ import { MAX_MENTORS } from '../constants.js';
 import { conversationLog, debugLog } from '../debug.js';
 import { listModels } from '../openrouter.js';
 import { isConversationBusy } from '../locks.js';
+import { trashVault } from '../notes.js';
 
 const router = Router();
 
@@ -97,6 +98,7 @@ router.get(
       roundCandidates,
       pendingCandidates,
       discardedCandidates,
+      deliberating: isConversationBusy(id),
     });
   })
 );
@@ -129,6 +131,7 @@ router.delete(
       conversationLog(id, 'conversation.delete', { found: false });
       return res.status(404).json({ error: 'Conversación no encontrada' });
     }
+    trashVault({ kind: 'conversation', id });
     conversationLog(id, 'conversation.deleted', {});
     res.json({ ok: true });
   })

@@ -40,10 +40,13 @@ Un proyecto que reúne varias salas, como la Academia o el Liceo. Sus salas comp
 
 ### Hypomnémata: la memoria
 
-Los antiguos llamaban así a sus cuadernos de notas. Elige un modelo como **escribano** y, cada vez que se cierra una ronda, pondrá al día un cuaderno en Markdown que todos los sofistas leen antes de hablar. Hay un cuaderno por escuela, o por sala si no tiene escuela.
+Los antiguos llamaban así a sus cuadernos de notas. Elige un modelo como **escribano** y, cada vez que se cierra una ronda, tomará notas en archivos Markdown enlazados entre sí con `[[Título]]`, al estilo de Obsidian: una por persona, decisión o asunto. Hay una carpeta por escuela, o por sala si no tiene escuela.
 
+- Las notas no viajan en cada ronda. Los sofistas las buscan y abren solo cuando las necesitan, y la opinión indica cuáles consultaron. Los modelos que no usan herramientas no pueden consultarlas.
 - El escribano solo lee lo que entró al hilo, nunca lo descartado.
-- Puedes editarlo a mano, volver a una de las últimas 50 versiones y descargarlo como `AGENTS.md`.
+- Son archivos normales en `data/notas/`: puedes abrir esa carpeta con Obsidian y editarlos. Se leen los `.md` de la carpeta de cada escuela, no los de subcarpetas.
+- Se conservan las últimas 50 versiones de cada nota. Lo que eliminas pasa a `data/notas/.trash`.
+- Todas juntas se descargan como `AGENTS.md`.
 
 ### Órganon: herramientas MCP
 
@@ -54,16 +57,28 @@ Conecta servidores [MCP](https://modelcontextprotocol.io) remotos (URL) o locale
 - Un servidor local es un programa que corre en tu máquina con tus permisos: añade solo los que conozcas.
 - Los servidores que exigen iniciar sesión con OAuth aún no están soportados; sí los que aceptan una cabecera `Authorization`.
 
+## La ronda
+
+Elegir es decidir quién habló en la mesa. Si de cuatro sofistas eliges a uno, es como si se hubiera adelantado: los otros tres no opinaron, pero lo oyeron. En la siguiente pregunta todos recuerdan lo que preguntaste y lo que elegiste, y nadie lo descartado, ni siquiera quien lo dijo.
+
+Cada opinión aparece en cuanto llega y ya se puede leer y elegir. **Continuar** espera a que respondan todos. Si cierras o recargas la página a mitad de ronda, las opiniones se guardan igual.
+
+## Ayuda
+
+El botón de ayuda, abajo a la izquierda, abre **Isagogé**: una guía de nueve pasos sobre cómo se usa todo esto.
+
 ## Costos
 
 - Listar modelos (`GET /api/v1/models`) es gratis.
 - Generar respuestas (chat completions) consume créditos según el modelo.
 - El escribano hace una consulta por ronda cerrada.
-- Las imágenes se reenvían en cada turno a cada sofista, y cada consulta a una herramienta añade otra llamada al modelo.
+- La conversación viaja entera en cada ronda, pero lo que ya se envió se lee de la caché del proveedor, mucho más barata, si la ronda anterior es reciente. En los modelos Claude, que hay que pedírselo, se guarda una hora; en los demás decide el proveedor.
+- Las imágenes se reenvían en cada turno a cada sofista, y cada consulta a una herramienta o a las notas añade otra llamada al modelo.
 
 ## Datos
 
 - SQLite en `data/sophistai.sqlite` (gitignored), imágenes incluidas.
+- Notas en `data/notas/` (gitignored).
 - Servidores MCP en `data/mcp.json` (gitignored, permisos `0600`).
 - Puerto por defecto: `3847` (`PORT` en `.env`).
 
@@ -73,7 +88,7 @@ Pon `SOPHISTAI_DEBUG=1` en `.env` y reinicia. Con eso se registra cada interacci
 
 - Consola: líneas `[sophistai:debug] …`
 - `data/logs/app.jsonl` — todo el servidor
-- `data/logs/conversation-{id}.jsonl` — eventos de esa sala (mensajes, requests a mentores, respuestas, selección, errores)
+- `data/logs/conversation-{id}.jsonl` — eventos de esa sala (mensajes, requests a mentores, respuestas, selección, errores). Cada respuesta anota en `usage` los tokens, los leídos de caché y el costo
 
 Las API keys se redactan en los logs. `/api/health` incluye `"debug": true|false`.
 

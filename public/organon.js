@@ -36,7 +36,7 @@ export function setupOrganon({ state, api, escapeHtml, onChange }) {
             <span class="muted">${escapeHtml(server.target)}</span>
           </summary>
           <div class="organon-tools"></div>
-          <button type="button" class="btn danger small" data-remove>Quitar servidor</button>
+          <button type="button" class="btn danger" data-remove>Quitar servidor</button>
         </details>`
       )
       .join('');

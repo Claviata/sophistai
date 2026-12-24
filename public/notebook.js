@@ -1,24 +1,33 @@
+const NEW_NOTE = '';
+
 /**
- * Hypomnémata: the notebook the scribe keeps. One per project, or one per room
- * when the room has no project.
+ * Hypomnémata: the linked Markdown notes the scribe keeps. One folder per
+ * school, or per room when the room has no school.
  */
 export function setupNotebook({ state, api, formatDate, paintStatus }) {
   const dialog = document.getElementById('notebook-dialog');
   const form = document.getElementById('notebook-form');
+  const picker = document.getElementById('notebook-note');
+  const newField = document.getElementById('notebook-new');
+  const nameInput = document.getElementById('notebook-name');
   const area = document.getElementById('notebook-content');
+  const links = document.getElementById('notebook-links');
   const copy = document.getElementById('notebook-copy');
   const history = document.getElementById('notebook-history');
   const download = document.getElementById('notebook-download');
   const update = document.getElementById('notebook-update');
+  const remove = document.getElementById('notebook-delete');
   const message = document.getElementById('notebook-message');
 
   let conversationId = null;
+  /** The note on screen as it was read; null while writing a new one. */
+  let note = null;
   let revisions = [];
-  let baseRevisionId = null;
   let polling = null;
 
   const url = (suffix = '') =>
     `/api/conversations/${conversationId}/memory${suffix}`;
+  const noteUrl = (title) => url(`/notes/${encodeURIComponent(title)}`);
 
   function say(text, isError = false) {
     message.textContent = text;
@@ -29,11 +38,40 @@ export function setupNotebook({ state, api, formatDate, paintStatus }) {
     return revision.author === 'scribe' ? 'Escribano' : 'Tú';
   }
 
-  async function showLatest() {
-    const data = await api(url('/revisions'));
-    revisions = data.revisions;
-    baseRevisionId = revisions[0]?.id ?? null;
-    area.value = revisions[0]?.content || '';
+  function isDirty() {
+    return area.value.trim() !== (note?.content || '');
+  }
+
+  function linkGroup(label, titles) {
+    if (titles.length === 0) return [];
+    return [
+      Object.assign(document.createElement('span'), { textContent: label }),
+      ...titles.map((title) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = title;
+        button.addEventListener('click', () => choose(title));
+        return button;
+      }),
+    ];
+  }
+
+  /** data is what the server says of a note, or null for a blank one. */
+  function show(data) {
+    note = data?.note || null;
+    revisions = data?.revisions || [];
+    // Edited outside the app: what is on disk is not a version yet.
+    if (note && revisions[0]?.content !== note.content) {
+      revisions = [
+        { id: 0, content: note.content, author: 'user', created_at: note.updated_at },
+        ...revisions,
+      ];
+    }
+    picker.value = note?.title ?? NEW_NOTE;
+    newField.hidden = Boolean(note);
+    nameInput.value = '';
+    area.value = note?.content || '';
+    remove.disabled = !note;
     history.replaceChildren(
       ...revisions.map(
         (revision, index) =>
@@ -44,9 +82,18 @@ export function setupNotebook({ state, api, formatDate, paintStatus }) {
       )
     );
     history.disabled = revisions.length < 2;
+    links.replaceChildren(
+      ...linkGroup('Enlaza con', note?.links || []),
+      ...linkGroup('La enlazan', note?.backlinks || [])
+    );
+    links.hidden = links.childElementCount === 0;
   }
 
-  /** Read the notebook's state, and keep reading while the scribe writes. */
+  async function load(title) {
+    show(title ? await api(noteUrl(title)) : null);
+  }
+
+  /** Read the state of the notes, and keep reading while the scribe writes. */
   async function refresh() {
     clearTimeout(polling);
     const id = state.conversation?.id;
@@ -63,22 +110,62 @@ export function setupNotebook({ state, api, formatDate, paintStatus }) {
     if (data.scribe.running) polling = setTimeout(refresh, 2000);
   }
 
+  function fillPicker() {
+    picker.replaceChildren(
+      ...state.notebook.notes.map(({ title }) => new Option(title, title)),
+      new Option('Nota nueva…', NEW_NOTE)
+    );
+  }
+
+  /** Show a note if it still exists, else the latest one, else a blank one. */
+  async function reload(title) {
+    await refresh();
+    fillPicker();
+    const titles = state.notebook.notes.map((n) => n.title);
+    await load(titles.includes(title) ? title : titles[0]);
+  }
+
+  async function choose(title) {
+    if (isDirty()) {
+      picker.value = note?.title ?? NEW_NOTE;
+      say('Guarda tus cambios antes de abrir otra nota.', true);
+      return;
+    }
+    say('');
+    try {
+      await load(title);
+      if (!title) nameInput.focus();
+    } catch (err) {
+      picker.value = note?.title ?? NEW_NOTE;
+      say(err.message, true);
+    }
+  }
+
   async function open() {
     conversationId = state.conversation.id;
-    const shared = state.notebook?.scope === 'project';
-    copy.textContent = shared
-      ? 'La memoria de esta escuela. Todos los sofistas de sus salas la leen antes de hablar.'
-      : 'La memoria de esta sala. Todos los sofistas la leen antes de hablar.';
+    const whose = state.notebook?.scope === 'project' ? 'esta escuela' : 'esta sala';
+    copy.textContent = `La memoria de ${whose}, en ${state.notebook?.folder}. Los sofistas la consultan solo cuando la necesitan.`;
     download.href = url('/AGENTS.md');
     update.disabled = !state.notebook?.scribe.model_id;
     say('');
+    fillPicker();
+    show(null);
+    dialog.showModal();
     try {
-      await showLatest();
+      await reload();
     } catch (err) {
       say(err.message, true);
     }
-    dialog.showModal();
   }
+
+  picker.addEventListener('change', () => choose(picker.value));
+
+  // Enter would press the first button of the form, which closes it.
+  nameInput.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    area.focus();
+  });
 
   history.addEventListener('change', () => {
     const revision = revisions.find((r) => r.id === Number(history.value));
@@ -89,7 +176,7 @@ export function setupNotebook({ state, api, formatDate, paintStatus }) {
   });
 
   update.addEventListener('click', async () => {
-    if (area.value.trim() !== (revisions[0]?.content || '')) {
+    if (isDirty()) {
       say('Guarda tus cambios antes de llamar al escribano.', true);
       return;
     }
@@ -97,36 +184,51 @@ export function setupNotebook({ state, api, formatDate, paintStatus }) {
     area.disabled = true;
     say('El escribano está escribiendo…');
     try {
-      const before = baseRevisionId;
+      const stamp = () =>
+        JSON.stringify(state.notebook.notes.map((n) => [n.title, n.updated_at]));
+      const before = stamp();
       const data = await api(url('/scribe'), { method: 'POST' });
-      await showLatest();
+      await reload(note?.title);
       if (data.scribe.error) say(data.scribe.error, true);
-      else say(baseRevisionId === before ? 'No había nada nuevo que anotar.' : 'Al día.');
+      else say(stamp() === before ? 'No había nada nuevo que anotar.' : 'Al día.');
     } catch (err) {
       say(err.message, true);
     } finally {
       update.disabled = false;
       area.disabled = false;
-      refresh();
+    }
+  });
+
+  remove.addEventListener('click', async () => {
+    const { title } = note;
+    try {
+      await api(noteUrl(title), { method: 'DELETE' });
+      await reload();
+      say(`«${title}» está en data/notas/.trash.`);
+    } catch (err) {
+      say(err.message, true);
     }
   });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (event.submitter?.value !== 'save') {
+    if (event.submitter?.value === 'cancel') {
       dialog.close();
       return;
     }
+    const title = note?.title ?? nameInput.value.trim();
+    if (!title) {
+      say('Ponle un título a la nota.', true);
+      nameInput.focus();
+      return;
+    }
     try {
-      await api(url(), {
+      const data = await api(noteUrl(title), {
         method: 'PUT',
-        body: JSON.stringify({
-          content: area.value,
-          base_revision_id: baseRevisionId,
-        }),
+        body: JSON.stringify({ content: area.value, version: note?.version ?? null }),
       });
-      dialog.close();
-      refresh();
+      await reload(data.note.title);
+      say('Guardada.');
     } catch (err) {
       say(err.message, true);
     }

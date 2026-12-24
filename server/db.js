@@ -135,6 +135,7 @@ ensureColumn(
   'INTEGER REFERENCES projects(id) ON DELETE SET NULL'
 );
 ensureColumn('conversations', 'scribe_model_id', 'TEXT');
+ensureColumn('memory_revisions', 'note', `TEXT NOT NULL DEFAULT ''`);
 ensureColumn('conversations', 'scribed_message_id', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('conversations', 'mcp_servers', `TEXT NOT NULL DEFAULT '[]'`);
 
@@ -354,7 +355,7 @@ export function updateConversation(id, patch = {}) {
     }
     nextServers = [...new Set(patch.mcp_servers)];
   }
-  // Another notebook now applies, so its scribe has to read this room again.
+  // Other notes now apply, so its scribe has to read this room again.
   const nextScribed =
     nextProject === current.project_id ? current.scribed_message_id : 0;
   db.prepare(
@@ -415,7 +416,7 @@ export function updateProject(id, patch = {}) {
   return getProject(id);
 }
 
-/** Rooms survive without a project; the shared notebook goes with it. */
+/** Rooms survive without a project; the versions of its notes go with it. */
 export const deleteProject = db.transaction((id) => {
   db.prepare(
     `UPDATE conversations SET project_id = NULL, scribed_message_id = 0
@@ -425,7 +426,7 @@ export const deleteProject = db.transaction((id) => {
 });
 
 /**
- * Whose notebook a room writes to: its project's when it has one, else its own.
+ * Whose notes a room writes to: its project's when it has one, else its own.
  */
 export function memoryScope(conversation) {
   if (conversation.project_id) {
@@ -434,6 +435,7 @@ export function memoryScope(conversation) {
       kind: 'project',
       column: 'project_id',
       id: project.id,
+      name: project.name,
       scribeModelId: project.scribe_model_id,
     };
   }
@@ -441,63 +443,47 @@ export function memoryScope(conversation) {
     kind: 'conversation',
     column: 'conversation_id',
     id: conversation.id,
+    name: conversation.title,
     scribeModelId: conversation.scribe_model_id,
   };
 }
 
-const MEMORY_REVISIONS_KEPT = 50;
+const NOTE_REVISIONS_KEPT = 50;
 
-export function getMemory(scope) {
-  return (
-    db
-      .prepare(
-        `SELECT id, content, author, model_id, created_at
-         FROM memory_revisions WHERE ${scope.column} = ?
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(scope.id) || null
-  );
-}
-
-export function listMemoryRevisions(scope) {
+/** Notes live as files (see notes.js); these are their earlier versions. */
+export function listNoteRevisions(scope, note) {
   return db
     .prepare(
       `SELECT id, content, author, model_id, created_at
-       FROM memory_revisions WHERE ${scope.column} = ?
+       FROM memory_revisions WHERE ${scope.column} = ? AND note = ?
        ORDER BY id DESC`
     )
-    .all(scope.id);
+    .all(scope.id, note);
 }
 
-/**
- * Append a revision. Returns null when baseRevisionId is no longer the latest,
- * so neither the scribe nor the user overwrites the other unseen.
- */
-export const saveMemory = db.transaction(
-  (scope, { content, author, modelId = null, baseRevisionId = null }) => {
-    const latest = getMemory(scope);
-    if ((latest?.id ?? null) !== (baseRevisionId ?? null)) return null;
-    if ((latest?.content ?? '') === content) {
-      return latest || { id: null, content: '' };
-    }
+export function latestNoteRevision(scope, note) {
+  return listNoteRevisions(scope, note)[0] || null;
+}
+
+export const recordNoteRevision = db.transaction(
+  (scope, note, { content, author, modelId = null }) => {
     db.prepare(
-      `INSERT INTO memory_revisions (${scope.column}, content, author, model_id)
-       VALUES (?, ?, ?, ?)`
-    ).run(scope.id, content, author, modelId);
+      `INSERT INTO memory_revisions (${scope.column}, note, content, author, model_id)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(scope.id, note, content, author, modelId);
     db.prepare(
       `DELETE FROM memory_revisions
-       WHERE ${scope.column} = ? AND id NOT IN (
-         SELECT id FROM memory_revisions WHERE ${scope.column} = ?
-         ORDER BY id DESC LIMIT ${MEMORY_REVISIONS_KEPT}
+       WHERE ${scope.column} = ? AND note = ? AND id NOT IN (
+         SELECT id FROM memory_revisions WHERE ${scope.column} = ? AND note = ?
+         ORDER BY id DESC LIMIT ${NOTE_REVISIONS_KEPT}
        )`
-    ).run(scope.id, scope.id);
-    return getMemory(scope);
+    ).run(scope.id, note, scope.id, note);
   }
 );
 
 /**
  * Messages the scribe has not read yet, leaving out any round the user can
- * still change: what is not chosen must never reach the notebook.
+ * still change: what is not chosen must never reach the notes.
  * includeChosen also takes a last round whose opinions were all chosen.
  */
 export function getUnscribedMessages(conversation, { includeChosen = false } = {}) {
@@ -859,7 +845,8 @@ export function getPendingCandidates(conversationId, userMessageId = null) {
 }
 
 /**
- * Council round for the latest user message only.
+ * Council round for the latest user message only, in the order of the table:
+ * opinions are saved as they arrive.
  * Closed once any opinion is dismissed. Fully selected rounds stay
  * open so the user can unselect before sending the next turn.
  */
@@ -889,7 +876,7 @@ export function getRoundCandidates(conversationId) {
        WHERE c.conversation_id = ?
          AND c.user_message_id = ?
          AND c.status IN ('pending', 'selected')
-       ORDER BY c.id ASC`
+       ORDER BY mentors.sort_order IS NULL, mentors.sort_order, c.id`
     )
     .all(conversationId, latestUser.id)
     .map(hydrateCandidate);

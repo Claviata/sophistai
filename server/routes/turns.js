@@ -12,13 +12,13 @@ import {
   selectCandidate,
   unselectCandidate,
   dismissPendingCandidates,
-  getMemory,
   getProject,
   memoryScope,
 } from '../db.js';
 import { MAX_IMAGES_PER_MESSAGE } from '../constants.js';
 import { withImages } from '../images.js';
 import { openToolbox } from '../mcp.js';
+import { withNoteTools } from '../notes.js';
 import { runScribe } from '../scribe.js';
 import { conversationLog } from '../debug.js';
 import { buildSystemPrompt, buildRoomTranscript, chatCompletion } from '../openrouter.js';
@@ -54,27 +54,28 @@ async function roomContext(conversation) {
     instructions: conversation.project_id
       ? getProject(conversation.project_id).instructions
       : '',
-    notebook: getMemory(memoryScope(conversation))?.content || '',
     toolbox: null,
     toolErrors: [],
   };
-  if (conversation.mcp_servers.length === 0) return context;
-  try {
-    context.toolbox = await openToolbox(conversation.mcp_servers);
-    context.toolErrors = context.toolbox.errors;
-  } catch (err) {
-    context.toolErrors = [{ server: 'Órganon', error: err.message }];
+  if (conversation.mcp_servers.length > 0) {
+    try {
+      context.toolbox = await openToolbox(conversation.mcp_servers);
+      context.toolErrors = context.toolbox.errors;
+    } catch (err) {
+      context.toolErrors = [{ server: 'Órganon', error: err.message }];
+    }
   }
+  context.toolbox = withNoteTools(context.toolbox, memoryScope(conversation));
   return context;
 }
 
-function completeMentor(conversation, context, history, conversationId, userMessage, mentor) {
-  const { instructions, notebook, toolbox } = context;
+async function completeMentor(conversation, context, history, conversationId, userMessage, mentor) {
+  const { instructions, toolbox } = context;
   const system = buildSystemPrompt({
     mentorName: mentor.name,
     language: conversation.language,
     instructions,
-    hasTools: Boolean(toolbox?.tools.length),
+    tools: toolbox?.tools,
   });
   const transcript = buildRoomTranscript(history);
   conversationLog(conversationId, 'mentor.request', {
@@ -84,7 +85,7 @@ function completeMentor(conversation, context, history, conversationId, userMess
     reasoningEffort: mentor.reasoning_effort || null,
     userMessageId: userMessage.id,
     system,
-    notebook,
+    tools: (toolbox?.tools || []).map((tool) => tool.function.name),
     transcript,
   });
   const started = Date.now();
@@ -95,9 +96,9 @@ function completeMentor(conversation, context, history, conversationId, userMess
     messages: history,
     reasoningEffort: mentor.reasoning_effort,
     instructions,
-    notebook,
     toolbox,
-  }).then(({ text, trace }) => {
+    sessionId: `sophistai-${conversationId}-${mentor.id}`,
+  }).then(({ text, trace, usage }) => {
     conversationLog(conversationId, 'mentor.response', {
       mentorId: mentor.id,
       mentorName: mentor.name,
@@ -106,41 +107,85 @@ function completeMentor(conversation, context, history, conversationId, userMess
       chars: text.length,
       content: text,
       tools: trace,
+      usage,
     });
     return { mentor, text, trace };
   });
 }
 
-async function fanOutMentors(mentors, conversation, context, history, conversationId, userMessage) {
-  let results = await Promise.allSettled(
-    mentors.map((mentor) =>
-      completeMentor(conversation, context, history, conversationId, userMessage, mentor)
-    )
-  );
-  results = await Promise.all(
-    results.map(async (result, index) => {
-      if (result.status === 'fulfilled') return result;
-      if (!shouldRetryMentorError(result.reason)) return result;
+/**
+ * OpenRouter sets aside the most each answer could cost, so a full table can be
+ * refused with credit to spare. What was set aside comes back shortly after the
+ * others finish.
+ */
+const WAITS_FOR_ROOM_MS = [0, 2_000, 10_000, 30_000];
+
+/**
+ * Ask everyone at once. One promise each, which only fails when there is
+ * nothing left to try.
+ */
+function askMentors(mentors, ask) {
+  const first = mentors.map(ask);
+  // Those refused for lack of room go one by one, not to be refused again.
+  let queue = Promise.allSettled(first);
+
+  async function askWithRoom(mentor) {
+    let refusal;
+    for (const ms of WAITS_FOR_ROOM_MS) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
       try {
-        const value = await completeMentor(
-          conversation,
-          context,
-          history,
-          conversationId,
-          userMessage,
-          mentors[index]
-        );
-        return { status: 'fulfilled', value };
-      } catch (reason) {
-        return { status: 'rejected', reason };
+        return await ask(mentor);
+      } catch (err) {
+        if (!err.noRoom) throw err;
+        refusal = err;
       }
+    }
+    throw refusal;
+  }
+
+  return first.map((attempt, index) =>
+    attempt.catch((err) => {
+      if (!shouldRetryMentorError(err)) throw err;
+      if (!err.noRoom) return ask(mentors[index]);
+      const answer = queue.then(() => askWithRoom(mentors[index]));
+      queue = answer.catch(() => {});
+      return answer;
     })
   );
-  return results;
+}
+
+/**
+ * One JSON answer when the turn is over or, for whoever accepts
+ * application/x-ndjson, a line of JSON for each thing that happens in it.
+ */
+function turnReply(req, res) {
+  const streams = req.get('accept') === 'application/x-ndjson';
+  // The reader may leave halfway: the turn goes on and is saved all the same.
+  const write = (line) => {
+    if (!res.destroyed) res.write(`${JSON.stringify(line)}\n`);
+  };
+  return {
+    event(type, data) {
+      if (!streams) return;
+      if (!res.headersSent) {
+        res.type('application/x-ndjson').set('Cache-Control', 'no-store');
+      }
+      write({ type, ...data });
+    },
+    end(status, payload) {
+      if (!res.headersSent) {
+        res.status(status).json(payload);
+        return;
+      }
+      write({ type: status < 400 ? 'done' : 'failed', status, ...payload });
+      res.end();
+    },
+  };
 }
 
 router.post('/turns', async (req, res) => {
   const conversationId = Number(req.params.id);
+  const reply = turnReply(req, res);
   try {
     const conversation = getConversation(conversationId);
     if (!conversation) {
@@ -224,113 +269,97 @@ router.post('/turns', async (req, res) => {
         language: conversation.language,
       });
 
-      const results = await fanOutMentors(
-        mentors,
-        conversation,
-        context,
-        history,
-        conversationId,
-        userMessage
+      reply.event('started', { userMessage });
+
+      const errors = [];
+      let saved = 0;
+      const answers = askMentors(mentors, (mentor) =>
+        completeMentor(
+          conversation,
+          context,
+          history,
+          conversationId,
+          userMessage,
+          mentor
+        )
+      );
+      await Promise.all(
+        mentors.map(async (mentor, index) => {
+          const who = {
+            mentorId: mentor.id,
+            mentorName: mentor.name,
+            modelId: mentor.model_id,
+          };
+          try {
+            const { text, trace } = await answers[index];
+            const candidate = insertCandidate({
+              conversationId,
+              userMessageId: userMessage.id,
+              mentorId: mentor.id,
+              content: text,
+              toolTrace: trace,
+            });
+            saved += 1;
+            conversationLog(conversationId, 'candidate.created', {
+              candidateId: candidate.id,
+              ...who,
+            });
+            reply.event('candidate', { candidate });
+          } catch (err) {
+            const error = {
+              mentor_id: mentor.id,
+              mentor_name: mentor.name,
+              model_id: mentor.model_id,
+              error: err?.message || String(err),
+            };
+            errors.push(error);
+            conversationLog(conversationId, 'mentor.error', {
+              ...who,
+              error: error.error,
+              detail: err?.detail,
+            });
+            reply.event('mentor_error', { error });
+          }
+        })
       );
 
-      const still = getConversation(conversationId);
-      if (!still) {
+      if (!getConversation(conversationId)) {
         conversationLog(conversationId, 'turn.aborted', {
           reason: 'conversation_deleted',
           userMessageId: userMessage.id,
         });
-        return res.status(410).json({
+        reply.end(410, {
           error: 'La sala se eliminó mientras los sofistas respondían.',
         });
+        return;
       }
 
-      const currentMentorIds = new Set(
-        getMentors(conversationId).map((m) => m.id)
-      );
-
-      const candidates = [];
-      const errors = [];
-
-      results.forEach((result, index) => {
-        const mentor = mentors[index];
-        if (result.status !== 'fulfilled') {
-          const error = result.reason?.message || String(result.reason);
-          errors.push({
-            mentor_id: mentor.id,
-            mentor_name: mentor.name,
-            model_id: mentor.model_id,
-            error,
-          });
-          conversationLog(conversationId, 'mentor.error', {
-            mentorId: mentor.id,
-            mentorName: mentor.name,
-            modelId: mentor.model_id,
-            error,
-          });
-          return;
-        }
-        if (!currentMentorIds.has(mentor.id)) {
-          errors.push({
-            mentor_id: mentor.id,
-            mentor_name: mentor.name,
-            model_id: mentor.model_id,
-            error: 'El sofista cambió durante el turno',
-          });
-          return;
-        }
-        try {
-          const candidate = insertCandidate({
-            conversationId,
-            userMessageId: userMessage.id,
-            mentorId: mentor.id,
-            content: result.value.text,
-            toolTrace: result.value.trace,
-          });
-          candidates.push(candidate);
-          conversationLog(conversationId, 'candidate.created', {
-            candidateId: candidate.id,
-            mentorId: mentor.id,
-            mentorName: mentor.name,
-            modelId: mentor.model_id,
-          });
-        } catch (err) {
-          errors.push({
-            mentor_id: mentor.id,
-            mentor_name: mentor.name,
-            model_id: mentor.model_id,
-            error: err.message,
-          });
-          conversationLog(conversationId, 'candidate.insert_failed', {
-            mentorId: mentor.id,
-            error: err.message,
-          });
-        }
-      });
-
-      if (candidates.length === 0) {
+      if (saved === 0) {
         deleteMessage(userMessage.id, conversationId);
         conversationLog(conversationId, 'turn.rolled_back', {
           userMessageId: userMessage.id,
           reason: 'all_mentors_failed',
           errors,
         });
-        return res.status(502).json({
+        reply.end(502, {
           error:
             'Ningún sofista respondió. Tu mensaje no se guardó; puedes reintentar.',
           errors,
         });
+        return;
       }
 
       conversationLog(conversationId, 'turn.completed', {
         userMessageId: userMessage.id,
-        candidateCount: candidates.length,
+        candidateCount: saved,
         errorCount: errors.length,
       });
 
-      res.json({
+      const round = getRoundCandidates(conversationId);
+      reply.end(200, {
         userMessage,
-        candidates,
-        roundCandidates: getRoundCandidates(conversationId),
+        candidates: round,
+        roundCandidates: round,
         errors,
         toolErrors: context.toolErrors,
       });
@@ -342,16 +371,17 @@ router.post('/turns', async (req, res) => {
       error: err.message,
       status: err.status || 500,
     });
-    if (!res.headersSent) {
-      res.status(err.status || 500).json({ error: err.message });
+    if (!res.writableEnded) {
+      reply.end(err.status || 500, { error: err.message });
     }
   }
 });
 
+// Choosing does not wait for the rest of the table: each sofista already has
+// its own copy of the conversation. Closing the round does.
 router.post('/select', (req, res) => {
   const conversationId = Number(req.params.id);
   try {
-    if (requireIdle(conversationId, res)) return;
     const conversation = getConversation(conversationId);
     if (!conversation) {
       conversationLog(conversationId, 'select.rejected', {
@@ -405,7 +435,6 @@ router.post('/select', (req, res) => {
 router.post('/unselect', (req, res) => {
   const conversationId = Number(req.params.id);
   try {
-    if (requireIdle(conversationId, res)) return;
     const conversation = getConversation(conversationId);
     if (!conversation) {
       conversationLog(conversationId, 'unselect.rejected', {

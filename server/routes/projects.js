@@ -5,6 +5,7 @@ import {
   listProjects,
   updateProject,
 } from '../db.js';
+import { trashVault } from '../notes.js';
 
 const router = Router();
 const NOT_FOUND = { error: 'Escuela no encontrada' };
@@ -24,9 +25,9 @@ router.patch('/:id', (req, res) => {
 });
 
 router.delete('/:id', (req, res) => {
-  if (deleteProject(Number(req.params.id)).changes === 0) {
-    return res.status(404).json(NOT_FOUND);
-  }
+  const id = Number(req.params.id);
+  if (deleteProject(id).changes === 0) return res.status(404).json(NOT_FOUND);
+  trashVault({ kind: 'project', id });
   res.json({ ok: true });
 });
 

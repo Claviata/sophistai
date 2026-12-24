@@ -3,6 +3,7 @@ import DOMPurify from '/vendor/dompurify/purify.es.mjs';
 import { chooseReasoningEffort } from '/reasoning.js';
 import { IMAGE_TYPES, MAX_IMAGES, imagesFrom, uploadImage } from '/images.js';
 import { pickNames } from '/names.js';
+import { setupGuide } from '/guide.js';
 import { setupNotebook } from '/notebook.js';
 import { setupOrganon } from '/organon.js';
 
@@ -19,6 +20,7 @@ const keyDialog = document.getElementById('key-dialog');
 const keyForm = document.getElementById('key-form');
 const keyInput = document.getElementById('api-key-input');
 const keyError = document.getElementById('key-error');
+const keyCancel = document.getElementById('key-cancel');
 const btnSettings = document.getElementById('btn-settings');
 const btnNew = document.getElementById('btn-new');
 const modelsDialog = document.getElementById('models-dialog');
@@ -54,15 +56,16 @@ let reconcilePromise = null;
 let reconcileFailed = false;
 const ROOM_HASH_RE = /^#\/c\/(\d+)$/;
 
-const ICON_MENU = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>`;
+const ICON_PANEL_LEFT = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3h11v10h-11zM6.5 3v10"/></svg>`;
+const ICON_PANEL_RIGHT = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3h11v10h-11zM9.5 3v10"/></svg>`;
 const ICON_MORE = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5h.01M8 8h.01M8 12.5h.01" stroke-width="3"/></svg>`;
-const ICON_SEND = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 8 3 3v4l6 1-6 1z"/></svg>`;
-const ICON_EQ = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2v12M2 7h4M8 2v12M6 10h4M12 2v12M10 5h4"/></svg>`;
+const ICON_SEND = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>`;
 const ICON_TRASH = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4h9M6 4V3h4v1M5 4.5l.4 8.5h5.2L11 4.5M6.5 6.5v5M9.5 6.5v5"/></svg>`;
 const ICON_PLUS = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>`;
 
 const ICON_IMAGE = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM2 11l3.5-3.5L8 10l2-2 4 4M10.5 5.5h.01"/></svg>`;
 
+/** 'replace' and 'invite' seat sofistas; 'scribe' picks one model, or none. */
 let modelsModalMode = 'replace';
 
 const state = {
@@ -90,6 +93,13 @@ const state = {
   composerDraft: '',
   /** Images waiting to be sent: [{ file, url }], url being the local preview. */
   composerImages: [],
+  /**
+   * The turn under way: { conversationId, started, failed } plus the question
+   * and its images until the server has saved them.
+   */
+  asking: null,
+  /** An opinion is being chosen or let go. It can happen during a turn. */
+  choosing: false,
   deleteTarget: null,
   projects: [],
   editingProjectId: null,
@@ -109,13 +119,48 @@ async function api(path, options = {}) {
   } catch {
     data = null;
   }
-  if (!res.ok) {
-    const err = new Error(data?.error || `Error ${res.status}`);
-    err.status = res.status;
-    err.data = data;
-    throw err;
-  }
+  if (!res.ok) throw apiError(res.status, data);
   return data;
+}
+
+function apiError(status, data) {
+  return Object.assign(new Error(data?.error || `Error ${status}`), {
+    status,
+    data,
+  });
+}
+
+/**
+ * Ask the table. onEvent gets each thing as it happens; resolves with the last
+ * one. An error without data means the line was cut, not that the turn failed.
+ */
+async function streamTurn(conversationId, payload, onEvent) {
+  const res = await fetch(`/api/conversations/${conversationId}/turns`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw apiError(res.status, await res.json().catch(() => null));
+
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  let last = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const lines = (buffer + value).split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      last = JSON.parse(line);
+      onEvent(last);
+    }
+  }
+  if (last?.type === 'failed') throw apiError(last.status, last);
+  if (last?.type !== 'done') throw new Error('Se cortó la conexión con el servidor');
+  return last;
 }
 
 function escapeHtml(str) {
@@ -155,6 +200,51 @@ function hasPendingChoices(round = state.roundCandidates) {
   return (round || []).some(isPending);
 }
 
+function isBusy() {
+  return state.loading || state.choosing;
+}
+
+/** The turn under way in the room on screen, if there is one. */
+function roomAsking() {
+  const { asking, conversation } = state;
+  return asking && asking.conversationId === conversation?.id ? asking : null;
+}
+
+function waitingMentors() {
+  const asking = roomAsking();
+  if (!asking) return [];
+  const answered = new Set(state.roundCandidates.map((c) => c.mentor_id));
+  return state.mentors.filter(
+    (m) => !answered.has(m.id) && !asking.failed.includes(m.id)
+  );
+}
+
+/** Place at the table; whoever left it goes last. */
+function seatOrder(mentorId) {
+  const index = state.mentors.findIndex((m) => m.id === mentorId);
+  return index < 0 ? state.mentors.length : index;
+}
+
+function setRound(round) {
+  state.roundCandidates = round;
+  state.pendingCandidates = round.filter(isPending);
+}
+
+/** Add or update opinions, without moving the reader from the one on screen. */
+function mergeRound(candidates) {
+  const byId = new Map(
+    [...state.roundCandidates, ...candidates].map((c) => [c.id, c])
+  );
+  setRound(
+    [...byId.values()].sort(
+      (a, b) => seatOrder(a.mentor_id) - seatOrder(b.mentor_id) || a.id - b.id
+    )
+  );
+  if (!byId.has(state.draftTabId)) {
+    state.draftTabId = candidates[0]?.id ?? null;
+  }
+}
+
 function dateLocale() {
   return state.conversation?.language === 'en' ? 'en' : 'es';
 }
@@ -171,6 +261,20 @@ function formatDate(iso) {
   } catch {
     return iso;
   }
+}
+
+/** The hour if it is today, the day if it is this year, else the month. */
+function formatShortDate(iso) {
+  const date = new Date(iso + (iso.endsWith('Z') ? '' : 'Z'));
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const options =
+    date.toDateString() === now.toDateString()
+      ? { hour: '2-digit', minute: '2-digit' }
+      : date.getFullYear() === now.getFullYear()
+        ? { day: 'numeric', month: 'short' }
+        : { month: 'short', year: 'numeric' };
+  return date.toLocaleString('es', options);
 }
 
 function syncDocumentLang() {
@@ -233,8 +337,7 @@ function restoreComposer() {
 
 function resizeComposer(area) {
   area.style.height = 'auto';
-  const min = 33.6;
-  area.style.height = `${Math.max(min, Math.min(area.scrollHeight, 192))}px`;
+  area.style.height = `${area.scrollHeight}px`; // CSS holds the limits.
 }
 
 function isNarrow() {
@@ -307,14 +410,10 @@ function toggleParams() {
   else closeParams();
 }
 
-const WORDMARK_HEAD = `<p class="wordmark wordmark-head" lang="el">σοφισταί</p>`;
-
-function roomHeadMenuHtml() {
-  return `
-        <button type="button" class="btn ghost icon-only btn-menu" id="btn-menu" aria-label="Mostrar salas">
-          ${ICON_MENU}
-        </button>
-        ${WORDMARK_HEAD}`;
+function headMenuHtml() {
+  return `<button type="button" class="btn plain icon-only btn-menu" id="btn-menu" aria-label="Mostrar salas">
+          ${ICON_PANEL_LEFT}
+        </button>`;
 }
 
 async function refreshKeyStatus() {
@@ -355,6 +454,8 @@ async function loadRoom(id, { keepDraft = false } = {}) {
   state.draftTabId = (firstOpen || state.roundCandidates[0] || {}).id ?? null;
   setRoomHash(id);
   if (notebookData.scribe.running) notebook.refresh();
+  if (state.asking?.followed && !roomAsking()) stopFollowing();
+  if (data.deliberating && !state.asking) followTurn(id);
 }
 
 async function createRoom(projectId = null) {
@@ -375,8 +476,11 @@ function openKeyDialog({ required = false } = {}) {
   keyError.textContent = '';
   keyInput.value = '';
   state.keyRequired = required;
+  keyCancel.hidden = required;
   keyDialog.showModal();
 }
+
+keyCancel.addEventListener('click', () => keyDialog.close());
 
 keyDialog.addEventListener('cancel', (event) => {
   if (state.keyRequired && !state.apiKeyConfigured) {
@@ -403,6 +507,7 @@ keyForm.addEventListener('submit', async (event) => {
 });
 
 btnSettings.addEventListener('click', () => openKeyDialog());
+setupGuide();
 
 async function startRoom(projectId = null) {
   if (!state.apiKeyConfigured) {
@@ -466,7 +571,7 @@ schoolDelete.addEventListener('click', () => {
   schoolDialog.close();
   askDelete(
     { kind: 'project', id: project.id },
-    `Se eliminará la escuela «${project.name}» con sus instrucciones y su cuaderno. Sus salas se conservan.`
+    `Se eliminará la escuela «${project.name}» con sus instrucciones. Sus salas se conservan y sus notas pasan a data/notas/.trash.`
   );
 });
 
@@ -487,8 +592,34 @@ modelsCancel.addEventListener('click', () => modelsDialog.close());
 
 modelsSearch.addEventListener('input', () => renderModelsList());
 
+async function saveScribe() {
+  const patch = { scribe_model_id: [...state.selectedModelIds][0] || null };
+  const projectId = state.conversation.project_id;
+  modelsStatus.textContent = 'Guardando…';
+  try {
+    if (projectId) {
+      await api(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+    } else {
+      await saveRoomMeta(patch);
+    }
+    await notebook.refresh();
+    modelsDialog.close();
+    snapshotComposer();
+    render();
+  } catch (err) {
+    modelsStatus.textContent = err.message;
+  }
+}
+
 modelsConfirm.addEventListener('click', async () => {
   if (!state.conversation) return;
+  if (modelsModalMode === 'scribe') {
+    await saveScribe();
+    return;
+  }
   const selected = state.modelsCache.filter((m) =>
     state.selectedModelIds.has(m.id)
   );
@@ -616,13 +747,8 @@ function modelLimits(model) {
     .join(' · ');
 }
 
-function selectedModelCaption(mentor) {
-  const id = String(mentor.model_id || '');
-  const cached = state.modelsCache.find((x) => x.id === id);
-  if (cached?.name && cached.name !== id) {
-    return `${cached.name} · ${id}`;
-  }
-  return id;
+function modelName(id) {
+  return state.modelsCache.find((m) => m.id === id)?.name || String(id || '');
 }
 
 function effortChoices(model) {
@@ -723,7 +849,7 @@ function reconcileEfforts() {
     !state.modelsCache.length ||
     reconcilePromise ||
     reconcileFailed ||
-    state.loading
+    isBusy()
   ) {
     return;
   }
@@ -768,25 +894,95 @@ function effortControlHtml(mentor, busy) {
         }>${escapeHtml(effortLabel(effort))}</option>`
     ),
   ].join('');
-  return `<label class="chip-effort">Pensamiento
+  return `<label class="mentor-effort">Pensamiento
     <select data-effort="${mentor.id}" aria-label="Nivel de pensamiento de ${escapeHtml(
       mentor.name
     )}" ${busy ? 'disabled' : ''}>${options}</select>
   </label>`;
 }
 
+/** OpenRouter quotes dollars per token; people compare them per million. */
+function pricePerMillion(value) {
+  const dollars = Number(value) * 1e6;
+  const digits = dollars < 0.1 ? 3 : 2;
+  return `$${dollars.toLocaleString('en', { maximumFractionDigits: digits })}`;
+}
+
 function formatPricing(pricing) {
-  if (!pricing) return '';
-  const prompt = pricing.prompt;
-  const completion = pricing.completion;
-  if (prompt == null && completion == null) return '';
-  const p = Number(prompt);
-  const c = Number(completion);
-  if (p === 0 && c === 0) return 'Gratis';
-  return `prompt ${prompt} · completion ${completion}`;
+  if (pricing?.prompt == null || pricing.completion == null) return '';
+  const prices = [pricing.prompt, pricing.completion];
+  if (prices.some((price) => !(Number(price) >= 0))) return 'Variable';
+  if (prices.every((price) => Number(price) === 0)) return 'Gratis';
+  return prices.map(pricePerMillion).join(' / ');
+}
+
+function modelRowHtml(model, { type, checked, disabled = false, seated = false }) {
+  const limits = modelLimits(model);
+  return `
+    <label class="model-row${seated ? ' is-seated' : ''}">
+      <input type="${type}" name="model" data-model-id="${escapeHtml(model.id)}" ${
+        checked ? 'checked' : ''
+      } ${disabled ? 'disabled' : ''} />
+      <span>
+        <span class="title">${escapeHtml(model.name || model.id)}</span>
+        <span class="id">${escapeHtml(model.id)}${limits ? ` · ${limits}` : ''}</span>
+      </span>
+      <span class="aside">${
+        seated ? 'Ya en la mesa' : escapeHtml(formatPricing(model.pricing))
+      }</span>
+    </label>`;
+}
+
+/** One choice: the current scribe and the models at the table come first. */
+function scribeRowsHtml(models, showNone) {
+  const chosen = [...state.selectedModelIds][0] || '';
+  const near = [chosen, ...state.mentors.map((m) => m.model_id)];
+  const rank = (m) => (near.includes(m.id) ? near.indexOf(m.id) : near.length);
+  const none = `
+    <label class="model-row">
+      <input type="radio" name="model" data-model-id="" ${chosen ? '' : 'checked'} />
+      <span>
+        <span class="title">Sin escribano</span>
+        <span class="id">Las notas las llevas tú</span>
+      </span>
+      <span class="aside"></span>
+    </label>`;
+  return [
+    showNone ? none : '',
+    ...models
+      .toSorted((a, b) => rank(a) - rank(b))
+      .map((m) =>
+        modelRowHtml(
+          { ...m, vision: true, tools: true }, // it needs neither
+          { type: 'radio', checked: m.id === chosen }
+        )
+      ),
+  ].join('');
+}
+
+function sofistaRowsHtml(models) {
+  const seats = new Set(state.mentors.map((x) => x.model_id));
+  const atCap = state.selectedModelIds.size >= MAX_MENTORS;
+  return models
+    .map((m) => {
+      const seated = modelsModalMode === 'invite' && seats.has(m.id);
+      const checked = state.selectedModelIds.has(m.id);
+      return modelRowHtml(m, {
+        type: 'checkbox',
+        checked,
+        seated,
+        disabled: seated || (!checked && atCap),
+      });
+    })
+    .join('');
 }
 
 function renderModelsList() {
+  if (state.modelsLoading) {
+    modelsList.innerHTML = `<div class="pane-empty">Cargando…</div>`;
+    return;
+  }
+
   const q = modelsSearch.value.trim().toLowerCase();
   const filtered = !q
     ? state.modelsCache
@@ -795,50 +991,25 @@ function renderModelsList() {
           String(m.id).toLowerCase().includes(q) ||
           String(m.name).toLowerCase().includes(q)
       );
+  const picksScribe = modelsModalMode === 'scribe';
 
-  if (state.modelsLoading) {
-    modelsList.innerHTML = `<div class="pane-empty">Cargando…</div>`;
-    return;
-  }
-
-  if (filtered.length === 0) {
+  if (filtered.length === 0 && !(picksScribe && !q)) {
     modelsList.innerHTML = `<div class="pane-empty">Nada que mostrar.</div>`;
     return;
   }
 
-  const seated = new Set(state.mentors.map((x) => x.model_id));
-  modelsList.innerHTML = filtered
-    .map((m) => {
-      const locked = modelsModalMode === 'invite' && seated.has(m.id);
-      const checked = state.selectedModelIds.has(m.id) ? 'checked' : '';
-      const atCap = state.selectedModelIds.size >= MAX_MENTORS;
-      const disabled =
-        locked || (!state.selectedModelIds.has(m.id) && atCap) ? 'disabled' : '';
-      const pricing = [formatPricing(m.pricing), modelLimits(m)]
-        .filter(Boolean)
-        .join(' · ');
-      return `
-        <label class="model-row${locked ? ' is-seated' : ''}">
-          <input type="checkbox" data-model-id="${escapeHtml(m.id)}" ${checked} ${disabled} />
-          <span class="meta">
-            <span class="title">${escapeHtml(m.name || m.id)}</span>
-            <span class="id">${escapeHtml(m.id)}</span>
-            ${
-              locked
-                ? `<span class="seated">Ya está en el consejo</span>`
-                : pricing
-                  ? `<span class="pricing">${escapeHtml(pricing)}</span>`
-                  : ''
-            }
-          </span>
-        </label>
-      `;
-    })
-    .join('');
+  modelsList.innerHTML = picksScribe
+    ? scribeRowsHtml(filtered, !q)
+    : sofistaRowsHtml(filtered);
 
-  modelsList.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+  modelsList.querySelectorAll('input').forEach((input) => {
     input.addEventListener('change', () => {
       const id = input.getAttribute('data-model-id');
+      if (picksScribe) {
+        // Not drawn again: the arrow keys would lose their place.
+        state.selectedModelIds = new Set(id ? [id] : []);
+        return;
+      }
       if (input.checked) {
         if (state.selectedModelIds.size >= MAX_MENTORS) {
           input.checked = false;
@@ -854,16 +1025,32 @@ function renderModelsList() {
   });
 }
 
-async function openModelsModal({ invite = false } = {}) {
-  if (state.loading) return;
+const MODELS_MODAL = {
+  replace: {
+    title: 'Modelos',
+    copy: 'Catálogo de OpenRouter. Marca hasta 8 sofistas de esta sala.',
+    confirm: 'Confirmar',
+  },
+  invite: {
+    title: 'Invitar',
+    copy: 'Suma modelos al consejo. Los sofistas actuales se quedan.',
+    confirm: 'Invitar',
+  },
+  scribe: {
+    title: 'Escribano',
+    copy: 'Un modelo que toma notas al cerrar cada ronda. Uno económico suele bastar.',
+    confirm: 'Confirmar',
+  },
+};
+
+async function openModelsModal(mode = 'replace') {
+  const invite = mode === 'invite';
+  if (isBusy()) return;
   if (!state.apiKeyConfigured) {
     openKeyDialog({ required: true });
     return;
   }
-  if (
-    !invite &&
-    state.roundCandidates.some(isPending)
-  ) {
+  if (mode === 'replace' && state.roundCandidates.some(isPending)) {
     state.error = 'Hay opiniones por revisar. Elige o pulsa Continuar.';
     render();
     return;
@@ -873,18 +1060,16 @@ async function openModelsModal({ invite = false } = {}) {
     render();
     return;
   }
-  modelsModalMode = invite ? 'invite' : 'replace';
-  const title = document.getElementById('models-title');
-  const copy = document.getElementById('models-copy');
-  const confirm = document.getElementById('models-confirm');
-  if (title) title.textContent = invite ? 'Invitar' : 'Modelos';
-  if (copy) {
-    copy.textContent = invite
-      ? 'Suma modelos al consejo. Los sofistas actuales se quedan.'
-      : 'Catálogo de OpenRouter. Marca hasta 8 sofistas de esta sala.';
-  }
-  if (confirm) confirm.textContent = invite ? 'Invitar' : 'Confirmar';
-  state.selectedModelIds = new Set(state.mentors.map((m) => m.model_id));
+  modelsModalMode = mode;
+  const words = MODELS_MODAL[mode];
+  document.getElementById('models-title').textContent = words.title;
+  document.getElementById('models-copy').textContent = words.copy;
+  modelsConfirm.textContent = words.confirm;
+  state.selectedModelIds = new Set(
+    mode === 'scribe'
+      ? [state.notebook?.scribe.model_id].filter(Boolean)
+      : state.mentors.map((m) => m.model_id)
+  );
   modelsSearch.value = '';
   modelsStatus.textContent = '';
   state.modelsLoading = true;
@@ -894,7 +1079,7 @@ async function openModelsModal({ invite = false } = {}) {
   try {
     const data = await api('/api/models');
     rememberModels(data.models || []);
-    modelsStatus.textContent = `${state.modelsCache.length} modelos`;
+    modelsStatus.textContent = `${state.modelsCache.length} modelos. Dólares por millón de tokens, entrada / salida.`;
   } catch (err) {
     if (!state.modelsCache.length) {
       catalogFailed = true;
@@ -950,7 +1135,7 @@ async function saveRoomMeta(patch) {
 }
 
 function composerDisabled() {
-  return hasPendingChoices() || state.loading;
+  return hasPendingChoices() || isBusy();
 }
 
 function clearComposerImages() {
@@ -985,7 +1170,7 @@ function composerImagesHtml() {
   return `
     ${
       blind.length
-        ? `<p class="status-line warn">No verán las imágenes: ${escapeHtml(blind.join(', '))}.</p>`
+        ? `<p class="status-line">No verán las imágenes: ${escapeHtml(blind.join(', '))}.</p>`
         : ''
     }
     <div class="composer-images">
@@ -1008,10 +1193,10 @@ function composerHtml() {
     ${composerImagesHtml()}
     <form id="compose-form" class="composer">
       <input type="file" id="image-input" accept="${IMAGE_TYPES.join(',')}" multiple hidden />
-      <button type="button" class="btn ghost icon-only" id="btn-image" aria-label="Adjuntar imágenes" ${disabled}>
+      <button type="button" class="btn plain icon-only" id="btn-image" aria-label="Adjuntar imágenes" ${disabled}>
         ${ICON_IMAGE}
       </button>
-      <textarea name="content" rows="1" placeholder="Escribe…" ${disabled}></textarea>
+      <textarea name="content" rows="1" placeholder="Escribe…" aria-label="Mensaje" ${disabled}></textarea>
       <button type="submit" class="btn primary icon-only" aria-label="Enviar" ${disabled}>
         ${ICON_SEND}
       </button>
@@ -1079,51 +1264,139 @@ function bindComposerImages(area) {
 async function sendTurn(content) {
   const conversationId = state.conversation.id;
   const images = state.composerImages;
+  const previousRound = state.roundCandidates;
+  const asking = { conversationId, content, images, started: false, failed: [] };
   state.error = '';
   state.loading = true;
   state.composerDraft = '';
   state.composerImages = [];
+  state.asking = asking;
+  state.draftTabId = null;
+  setRound([]);
   render();
   try {
     const attachment_ids = await Promise.all(
       images.map(({ file }) => uploadImage(api, conversationId, file))
     );
-    const data = await api(`/api/conversations/${conversationId}/turns`, {
-      method: 'POST',
-      body: JSON.stringify({ content, attachment_ids }),
-    });
+    const data = await streamTurn(
+      conversationId,
+      { content, attachment_ids },
+      (event) => onTurnEvent(asking, event)
+    );
     for (const { url } of images) URL.revokeObjectURL(url);
-    state.messages = [...state.messages, data.userMessage];
-    state.roundCandidates = data.roundCandidates || data.candidates || [];
-    state.pendingCandidates =
-      data.pendingCandidates || state.roundCandidates.filter(isPending);
-    const firstOpen = state.roundCandidates.find(isPending);
-    state.draftTabId = (firstOpen || state.roundCandidates[0] || {}).id ?? null;
-    state.error = [
-      ...(data.errors || []).map((x) => `${x.mentor_name}: ${x.error}`),
-      ...(data.toolErrors || []).map((x) => `Órganon, ${x.server}: ${x.error}`),
-    ].join(' · ');
+    if (roomAsking() === asking) {
+      state.error = [
+        ...data.errors.map(mentorErrorText),
+        ...data.toolErrors.map((x) => `Órganon, ${x.server}: ${x.error}`),
+      ].join(' · ');
+      notebook.refresh();
+    }
     await loadConversations();
-    notebook.refresh();
   } catch (err) {
-    state.error = err.message;
-    state.composerDraft = content;
-    state.composerImages = images;
-    if (err.data?.pendingCandidates) {
-      state.pendingCandidates = err.data.pendingCandidates;
-    }
-    if (err.data?.roundCandidates) {
-      state.roundCandidates = err.data.roundCandidates;
-    }
-    if (err.data?.errors?.length) {
-      state.error =
-        err.message +
-        ' · ' +
-        err.data.errors.map((x) => `${x.mentor_name}: ${x.error}`).join(' · ');
+    if (roomAsking() === asking) {
+      await recoverTurn(asking, err, previousRound);
+    } else if (err.data || !asking.started) {
+      // Looking at another room: the question must not be lost.
+      const room = state.conversations.find((c) => c.id === conversationId);
+      state.error = `«${room?.title ?? 'Otra sala'}»: ${err.message}`;
+      state.composerDraft ||= content;
+      if (state.composerImages.length === 0) state.composerImages = images;
     }
   } finally {
+    if (state.asking === asking) {
+      state.asking = null;
+      state.loading = false;
+    }
+    renderInPlace();
+  }
+}
+
+function mentorErrorText({ mentor_name, error }) {
+  return `${mentor_name}: ${error}`;
+}
+
+function onTurnEvent(asking, event) {
+  if (event.type === 'started') {
+    asking.started = true;
+    asking.messageId = event.userMessage.id;
+  }
+  if (event.type === 'mentor_error') asking.failed.push(event.error.mentor_id);
+  if (roomAsking() !== asking) return;
+
+  if (event.type === 'started') {
+    if (!state.messages.some((m) => m.id === asking.messageId)) {
+      state.messages = [...state.messages, event.userMessage];
+    }
+    renderInPlace();
+  } else if (event.type === 'candidate') {
+    mergeRound([event.candidate]);
+    paintArrival();
+  } else if (event.type === 'mentor_error') {
+    state.error = [state.error, mentorErrorText(event.error)]
+      .filter(Boolean)
+      .join(' · ');
+    renderInPlace();
+  }
+}
+
+/** Give the question back, unless the server kept it with some opinions. */
+async function recoverTurn(asking, err, previousRound) {
+  const cut = asking.started && !err.data;
+  let kept = false;
+  if (cut) {
+    state.asking = null;
     state.loading = false;
-    render();
+    try {
+      await loadRoom(asking.conversationId, { keepDraft: true });
+      kept = state.messages.some((m) => m.id === asking.messageId);
+    } catch {
+      // The server is still down: keep what is on screen.
+    }
+  } else {
+    state.messages = state.messages.filter((m) => m.id !== asking.messageId);
+    setRound(err.data?.roundCandidates || previousRound);
+  }
+  if (!kept) {
+    state.composerDraft = asking.content;
+    state.composerImages = asking.images;
+  }
+  state.error = [err.message, ...(err.data?.errors || []).map(mentorErrorText)].join(
+    ' · '
+  );
+}
+
+function stopFollowing() {
+  state.asking = null;
+  state.loading = false;
+}
+
+/** A turn this page did not start, or lost sight of: look until it is over. */
+async function followTurn(conversationId) {
+  const asking = { conversationId, started: true, failed: [], followed: true };
+  state.asking = asking;
+  state.loading = true;
+  while (state.asking === asking) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    if (state.asking !== asking) return;
+    if (roomAsking() !== asking) {
+      stopFollowing();
+      return;
+    }
+    try {
+      const data = await api(`/api/conversations/${conversationId}`);
+      if (roomAsking() !== asking) continue;
+      state.messages = data.messages;
+      mergeRound(data.roundCandidates);
+      if (data.deliberating) {
+        paintArrival();
+        continue;
+      }
+    } catch (err) {
+      if (roomAsking() !== asking) continue;
+      state.error = err.message;
+    }
+    stopFollowing();
+    renderInPlace();
   }
 }
 
@@ -1167,16 +1440,18 @@ function salaListHtml(items) {
       .map(
         (c) => `
       <li class="sala-item ${c.id === activeId ? 'is-active' : ''}">
-        <button type="button" class="sala-open" data-open="${c.id}">
+        <button type="button" class="sala-open" data-open="${c.id}" ${
+          c.id === activeId ? 'aria-current="page"' : ''
+        } title="${escapeHtml(
+          `${c.title} · ${languageLabel(c.language)} · ${formatDate(c.updated_at)}`
+        )}">
           <span class="title">${escapeHtml(c.title)}</span>
-          <span class="meta">${languageLabel(c.language)} · ${escapeHtml(
-            formatDate(c.updated_at)
-          )}</span>
+          <span class="meta">${escapeHtml(formatShortDate(c.updated_at))}</span>
         </button>
-        <button type="button" class="sala-more" data-delete="${c.id}" aria-label="Eliminar" ${
+        <button type="button" class="sala-more" data-delete="${c.id}" aria-label="Eliminar ${escapeHtml(c.title)}" ${
             state.loading && c.id === activeId ? 'disabled' : ''
           }>
-          ${ICON_MORE}
+          ${ICON_TRASH}
         </button>
       </li>`
       )
@@ -1311,21 +1586,9 @@ function bindParams() {
     })
   );
 
-  document.getElementById('room-scribe')?.addEventListener('change', (e) =>
-    apply(async () => {
-      const patch = { scribe_model_id: e.target.value || null };
-      const projectId = state.conversation.project_id;
-      if (projectId) {
-        await api(`/api/projects/${projectId}`, {
-          method: 'PATCH',
-          body: JSON.stringify(patch),
-        });
-      } else {
-        await saveRoomMeta(patch);
-      }
-      await notebook.refresh();
-    })
-  );
+  document
+    .getElementById('room-scribe')
+    ?.addEventListener('click', () => openModelsModal('scribe'));
 
   document
     .getElementById('btn-notebook')
@@ -1348,7 +1611,7 @@ function bindParams() {
   });
 
   document.getElementById('btn-invite')?.addEventListener('click', () => {
-    openModelsModal({ invite: true });
+    openModelsModal('invite');
   });
 
   document.getElementById('btn-models')?.addEventListener('click', () => {
@@ -1422,15 +1685,16 @@ function bindParams() {
 }
 
 function scribeStatusText() {
-  const { scribe, memory } = state.notebook || {};
+  const { scribe, notes = [] } = state.notebook || {};
   if (scribe?.running) return 'El escribano está escribiendo…';
   if (scribe?.error) return `El escribano falló: ${scribe.error}`;
-  if (memory?.content) {
-    return `Última anotación: ${formatDate(memory.created_at)}.`;
+  if (notes.length > 0) {
+    const count = notes.length === 1 ? '1 nota' : `${notes.length} notas`;
+    return `${count}. La última, ${formatDate(notes[0].updated_at)}.`;
   }
   return scribe?.model_id
-    ? 'Anotará cada ronda cuando la cierres.'
-    : 'Elige un modelo para que lleve la memoria. Cada ronda le cuesta una consulta.';
+    ? 'Tomará notas de cada ronda cuando la cierres.'
+    : 'Elige un modelo para que tome las notas. Cada ronda le cuesta una consulta.';
 }
 
 /** Only the line of text: a full render would steal focus while polling. */
@@ -1439,20 +1703,13 @@ function paintScribeStatus() {
   if (line) line.textContent = scribeStatusText();
 }
 
-function scribeOptionsHtml() {
-  const current = state.notebook?.scribe.model_id || '';
-  const seated = state.mentors.map((m) => m.model_id);
-  const nameOf = (id) =>
-    state.modelsCache.find((m) => m.id === id)?.name || id;
-  const option = (id) =>
-    `<option value="${escapeHtml(id)}" ${id === current ? 'selected' : ''}>${escapeHtml(nameOf(id))}</option>`;
-  const first = [...new Set([current, ...seated].filter(Boolean))];
-  const rest = state.modelsCache
-    .map((m) => m.id)
-    .filter((id) => !first.includes(id));
-  return `<option value="">Sin escribano</option>
-    ${first.map(option).join('')}
-    ${rest.length ? `<optgroup label="Catálogo">${rest.map(option).join('')}</optgroup>` : ''}`;
+function scribeButtonHtml(disabled) {
+  const id = state.notebook?.scribe.model_id;
+  const price = formatPricing(state.modelsCache.find((m) => m.id === id)?.pricing);
+  return `<button type="button" class="pick" id="room-scribe" ${disabled}>
+          <span>${escapeHtml(id ? modelName(id) : 'Sin escribano')}</span>
+          <span class="aside">${escapeHtml(id ? price : 'Elegir')}</span>
+        </button>`;
 }
 
 function memoryParamsHtml(busy) {
@@ -1460,28 +1717,17 @@ function memoryParamsHtml(busy) {
   const disabled = busy ? 'disabled' : '';
   const servers = state.mcpServers;
   return `
-    <label class="params-field">
-      Escuela
-      <select id="room-school" class="lang-select" ${disabled}>
-        <option value="">Sin escuela</option>
-        ${state.projects
-          .map(
-            (p) =>
-              `<option value="${p.id}" ${p.id === c.project_id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
-          )
-          .join('')}
-      </select>
-    </label>
-    <div class="params-field">
-      <label class="params-field">
-        ${c.project_id ? 'Escribano de la escuela' : 'Escribano'}
-        <select id="room-scribe" class="lang-select" ${disabled}>${scribeOptionsHtml()}</select>
-      </label>
+    <section class="params-section">
+      <h2 class="wired">Hypomnémata</h2>
+      <div class="field">
+        <span>${c.project_id ? 'Escribano de la escuela' : 'Escribano'}</span>
+        ${scribeButtonHtml(disabled)}
+      </div>
       <p class="params-copy" id="scribe-status">${escapeHtml(scribeStatusText())}</p>
-      <button type="button" class="btn ghost btn-block" id="btn-notebook">Hypomnémata</button>
-    </div>
-    <div class="params-field">
-      Órganon
+      <button type="button" class="btn ghost btn-block" id="btn-notebook">Abrir las notas</button>
+    </section>
+    <section class="params-section">
+      <h2 class="wired">Órganon</h2>
       <p class="params-copy">Los instrumentos (MCP) que los sofistas de esta sala pueden consultar.</p>
       ${state.mcpError ? `<p class="error">${escapeHtml(state.mcpError)}</p>` : ''}
       ${servers
@@ -1496,12 +1742,12 @@ function memoryParamsHtml(busy) {
         )
         .join('')}
       <button type="button" class="btn ghost btn-block" id="btn-organon">Configurar</button>
-    </div>`;
+    </section>`;
 }
 
 function renderParams(hasPending) {
   const c = state.conversation;
-  const busy = state.loading;
+  const busy = isBusy();
   const tab = state.roomTab || 'conversation';
   const discarded = state.discardedCandidates || [];
   const viewingDiscarded = tab === 'discarded';
@@ -1511,81 +1757,95 @@ function renderParams(hasPending) {
   const discardedLabel = viewingDiscarded
     ? 'Volver'
     : `Ver descartadas${discarded.length ? ` (${discarded.length})` : ''}`;
-  if (state.mentors.length > 0) ensureModelCatalog();
+  if (state.mentors.length > 0 || state.notebook?.scribe.model_id) {
+    ensureModelCatalog();
+  }
   if (state.modelsCache.length) reconcileEfforts();
   const canRemove = state.mentors.length > 1 && !busy;
   const canInvite = !busy && state.mentors.length < MAX_MENTORS;
-  const chips =
-    state.mentors.length === 0
-      ? `<p class="hint-line">Elige modelos.</p>`
-      : `<div class="mentor-chips">
-          ${state.mentors
-            .map(
-              (m) => `
-            <div class="chip">
-              <div class="chip-row">
-                <input type="text" value="${escapeHtml(m.name)}" data-mentor="${m.id}" aria-label="Seudónimo" ${
-                  busy ? 'disabled' : ''
-                } />
-                <button type="button" class="chip-remove" data-remove-mentor="${m.id}" aria-label="Quitar sofista" ${
-                  canRemove ? '' : 'disabled'
-                }>
-                  ${ICON_TRASH}
-                </button>
-              </div>
-              <span class="chip-model">${escapeHtml(
-                [selectedModelCaption(m), modelLimits(modelForMentor(m))]
-                  .filter(Boolean)
-                  .join(' · ')
-              )}</span>
-              ${effortControlHtml(m, busy)}
-            </div>`
-            )
-            .join('')}
-        </div>`;
+  const mentors = state.mentors
+    .map(
+      (m) => `
+        <div class="mentor">
+          <div class="mentor-row">
+            <input type="text" value="${escapeHtml(m.name)}" data-mentor="${m.id}" aria-label="Seudónimo" ${
+              busy ? 'disabled' : ''
+            } />
+            <button type="button" class="mentor-remove" data-remove-mentor="${m.id}" aria-label="Quitar a ${escapeHtml(m.name)}" ${
+              canRemove ? '' : 'disabled'
+            }>
+              ${ICON_TRASH}
+            </button>
+          </div>
+          <span class="mentor-model" title="${escapeHtml(m.model_id)}">${escapeHtml(
+            [modelName(m.model_id), modelLimits(modelForMentor(m))]
+              .filter(Boolean)
+              .join(' · ')
+          )}</span>
+          ${effortControlHtml(m, busy)}
+        </div>`
+    )
+    .join('');
 
   paramsBody.innerHTML = `
-    <label class="params-field">
-      Idioma
-      <select id="room-lang" class="lang-select" ${busy ? 'disabled' : ''}>
-        <option value="es" ${c.language === 'es' ? 'selected' : ''}>Español</option>
-        <option value="en" ${c.language === 'en' ? 'selected' : ''}>Inglés</option>
-      </select>
-    </label>
-    <div class="params-field">
-      <div class="params-field-head">
-        Sofistas
-        <button type="button" class="btn ghost icon-only" id="btn-invite" aria-label="Invitar modelos" ${
-          canInvite ? '' : 'disabled'
-        }>
-          ${ICON_PLUS}
-        </button>
+    <section class="params-section">
+      <h2 class="wired">Sala</h2>
+      <div class="pair">
+        <label>
+          Idioma
+          <select id="room-lang" ${busy ? 'disabled' : ''}>
+            <option value="es" ${c.language === 'es' ? 'selected' : ''}>Español</option>
+            <option value="en" ${c.language === 'en' ? 'selected' : ''}>Inglés</option>
+          </select>
+        </label>
+        <label>
+          Escuela
+          <select id="room-school" ${busy ? 'disabled' : ''}>
+            <option value="">Ninguna</option>
+            ${state.projects
+              .map(
+                (p) =>
+                  `<option value="${p.id}" ${p.id === c.project_id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+              )
+              .join('')}
+          </select>
+        </label>
       </div>
+    </section>
+    <section class="params-section">
+      <h2 class="wired">Sofistas</h2>
+      ${
+        mentors
+          ? `<div class="mentor-list">${mentors}</div>`
+          : `<p class="params-copy">La mesa está vacía.</p>`
+      }
       ${
         state.catalogError
-          ? `<p class="chip-effort-pending">${escapeHtml(state.catalogError)}</p>
-             <button type="button" class="btn ghost" data-retry-catalog>Reintentar</button>`
+          ? `<p class="error">${escapeHtml(state.catalogError)}</p>
+             <button type="button" class="btn ghost btn-block" data-retry-catalog>Reintentar</button>`
           : !state.modelsCache.length && state.mentors.length
-            ? `<p class="chip-effort-pending">Pensamiento…</p>`
+            ? `<p class="params-copy">Cargando el catálogo…</p>`
             : ''
       }
-      ${chips}
-    </div>
-    <button type="button" class="btn ghost btn-block" id="btn-models" ${
-      hasPending || busy ? 'disabled' : ''
-    }>Modelos</button>
-    <hr class="params-rule" />
+      <div class="pair">
+        <button type="button" class="btn ghost" id="btn-invite" ${
+          canInvite ? '' : 'disabled'
+        }>Invitar</button>
+        <button type="button" class="btn ghost" id="btn-models" ${
+          hasPending || busy ? 'disabled' : ''
+        }>Modelos</button>
+      </div>
+    </section>
     ${memoryParamsHtml(busy)}
-    <hr class="params-rule" />
-    <div class="params-field">
-      Lete
+    <section class="params-section">
+      <h2 class="wired">Lete</h2>
       <p class="params-copy">${discardedCopy}</p>
       <button type="button" class="btn ghost btn-block ${
         viewingDiscarded ? 'is-on' : ''
       }" id="btn-discarded">
         ${discardedLabel}
       </button>
-    </div>
+    </section>
   `;
   bindParams();
 }
@@ -1593,8 +1853,9 @@ function renderParams(hasPending) {
 function renderEmptyLanding() {
   main.innerHTML = `
     <div class="canvas">
-      <header class="room-head is-bare">
-        ${roomHeadMenuHtml()}
+      <header class="head">
+        ${headMenuHtml()}
+        <p class="wordmark wordmark-head" lang="el">σοφισταί</p>
       </header>
       <div class="empty-canvas">
         <div class="inner">
@@ -1628,41 +1889,114 @@ function messageImagesHtml(msg) {
     .join('')}</div>`;
 }
 
+/** One name on the line of the table, with its node. */
+function seatHtml(name, index, waiting = false) {
+  return `<span class="seat ${waiting ? 'is-waiting' : ''}" style="--i: ${index}"><span class="seat-name">${escapeHtml(name)}</span></span>`;
+}
+
+function emptyRoomHtml() {
+  if (state.mentors.length === 0) {
+    return `<div class="empty-room">
+      <p class="empty-prompt">La mesa está vacía</p>
+      <p class="hint-line">Sienta hasta ${MAX_MENTORS} sofistas para empezar.</p>
+      <button type="button" class="btn primary" id="btn-seat">Elegir modelos</button>
+    </div>`;
+  }
+  return `<div class="empty-room">
+    <div class="seats">${state.mentors.map((m, i) => seatHtml(m.name, i)).join('')}</div>
+    <p class="hint-line">La mesa está lista. Escribe y todos responderán a la vez.</p>
+  </div>`;
+}
+
+function askingHtml({ content, images }) {
+  return `<article class="msg user">
+      <div class="sr-only">Tú</div>
+      ${
+        images.length
+          ? `<div class="msg-images">${images
+              .map(
+                ({ file, url }) =>
+                  `<img src="${url}" alt="${escapeHtml(file.name)}" />`
+              )
+              .join('')}</div>`
+          : ''
+      }
+      ${content ? `<div class="body md">${renderMarkdown(content)}</div>` : ''}
+    </article>`;
+}
+
+/** The whole table thinking, before the first opinion arrives. */
+function deliberatingHtml() {
+  return `<div class="empty-room">
+      <div class="seats" aria-hidden="true">${waitingMentors()
+        .map((m, i) => seatHtml(m.name, i, true))
+        .join('')}</div>
+      <p class="hint-line" role="status">Los sofistas deliberan…</p>
+    </div>`;
+}
+
+function roundStatusText() {
+  const waiting = waitingMentors().map((m) => m.name);
+  if (waiting.length > 0) {
+    const names = new Intl.ListFormat('es').format(waiting);
+    return `${waiting.length === 1 ? 'Falta' : 'Faltan'} ${names}. Puedes ir leyendo y eligiendo.`;
+  }
+  return hasPendingChoices()
+    ? 'Elige una o varias opiniones. Continuar cierra la ronda.'
+    : '';
+}
+
+function activeCandidate(round = state.roundCandidates) {
+  return round.find((c) => c.id === state.draftTabId) || round[0] || null;
+}
+
+/** Opinions are tabs; those still to come hold their place at the table. */
+function seatsHtml(active) {
+  const seats = [
+    ...state.roundCandidates.map((cand) => ({
+      order: seatOrder(cand.mentor_id),
+      html: () => {
+        const chosen = cand.status === 'selected';
+        const current = cand.id === active.id;
+        return `
+          <button type="button" class="seat ${chosen ? 'is-chosen' : ''}" data-draft="${cand.id}" role="tab" aria-selected="${current}" tabindex="${current ? 0 : -1}" title="${escapeHtml(cand.mentor_name)}">
+            <span class="seat-name">${escapeHtml(cand.mentor_name)}</span>
+            ${chosen ? '<span class="sr-only">, elegida</span>' : ''}
+          </button>`;
+      },
+    })),
+    ...waitingMentors().map((mentor) => ({
+      order: seatOrder(mentor.id),
+      html: (index) => seatHtml(mentor.name, index, true),
+    })),
+  ].sort((a, b) => a.order - b.order);
+  return `<div class="seats" role="tablist" aria-label="Opiniones de los sofistas">
+        ${seats.map(({ html }, index) => html(index)).join('')}
+      </div>`;
+}
+
 function councilHtml(round, hasPending) {
-  if (!round.length) return '';
-  const activeId =
-    round.some((c) => c.id === state.draftTabId)
-      ? state.draftTabId
-      : round[0].id;
-  const active = round.find((c) => c.id === activeId) || round[0];
-  const selected = active.status === 'selected';
-  const busy = state.loading ? 'disabled' : '';
+  const active = activeCandidate(round);
+  if (!active) return '';
+  const cannotChoose =
+    state.choosing || (state.loading && !roomAsking()) ? 'disabled' : '';
 
   return `
     <section class="council">
-      <div class="council-tabs" role="tablist">
-        ${round
-          .map(
-            (cand) => `
-          <button type="button" class="council-tab ${
-            cand.id === active.id ? 'is-active' : ''
-          } ${cand.status === 'selected' ? 'is-chosen' : ''}" data-draft="${cand.id}" role="tab">
-            ${escapeHtml(cand.mentor_name)}
-          </button>`
-          )
-          .join('')}
+      ${seatsHtml(active)}
+      <div role="tabpanel" tabindex="0" aria-label="Opinión de ${escapeHtml(active.mentor_name)}">
+        ${toolTraceHtml(active)}
+        <div class="draft-body md">${renderMarkdown(active.content)}</div>
       </div>
-      ${toolTraceHtml(active)}
-      <div class="draft-body md">${renderMarkdown(active.content)}</div>
       <div class="council-actions">
         ${
-          selected
-            ? `<button type="button" class="btn brick small" data-unselect="${active.id}" ${busy}>Desmarcar</button>`
-            : `<button type="button" class="btn primary small" data-select="${active.id}" ${busy}>Elegir</button>`
+          active.status === 'selected'
+            ? `<button type="button" class="btn ghost" data-unselect="${active.id}" ${cannotChoose}>Desmarcar</button>`
+            : `<button type="button" class="btn primary" data-select="${active.id}" ${cannotChoose}>Elegir</button>`
         }
         ${
           hasPending
-            ? `<button type="button" class="btn ghost small" id="btn-dismiss" ${busy}>Continuar</button>`
+            ? `<button type="button" class="btn ghost" id="btn-dismiss" ${isBusy() ? 'disabled' : ''}>Continuar</button>`
             : ''
         }
       </div>
@@ -1672,7 +2006,10 @@ function councilHtml(round, hasPending) {
 
 function discardedHtml(discarded) {
   if (discarded.length === 0) {
-    return `<div class="pane-empty">Nada descartado.</div>`;
+    return `<div class="empty-room">
+      <p class="empty-prompt">Nada que olvidar</p>
+      <p class="hint-line">Aquí aparecerán las opiniones que no elijas.</p>
+    </div>`;
   }
   const grouped = discarded.reduce((acc, cand) => {
     const key = String(cand.user_message_id);
@@ -1685,7 +2022,7 @@ function discardedHtml(discarded) {
       .map(
         (group) => `
       <section class="discarded-group">
-        <p class="discarded-prompt muted">${escapeHtml(
+        <p class="discarded-prompt">${escapeHtml(
           group.prompt.length > 180
             ? `${group.prompt.slice(0, 180)}…`
             : group.prompt
@@ -1694,10 +2031,11 @@ function discardedHtml(discarded) {
           .map(
             (cand) => `
           <article class="discarded-item">
-            <header>
-              <strong>${escapeHtml(cand.mentor_name)}</strong>
-              <span class="muted">${escapeHtml(cand.model_id)}</span>
-            </header>
+            <h2 class="wired">
+              <span>${escapeHtml(cand.mentor_name)}
+                <span class="muted">${escapeHtml(modelName(cand.model_id))}</span>
+              </span>
+            </h2>
             <div class="body md">${renderMarkdown(cand.content)}</div>
           </article>`
           )
@@ -1708,20 +2046,73 @@ function discardedHtml(discarded) {
   </div>`;
 }
 
-function bindCouncil(c) {
-  main.querySelectorAll('[data-draft]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      snapshotComposer();
-      state.draftTabId = Number(btn.getAttribute('data-draft'));
-      render();
+function bindSeats() {
+  const tabs = [...main.querySelectorAll('[data-draft]')];
+  const showDraft = (tab) => {
+    snapshotComposer();
+    state.draftTabId = Number(tab.getAttribute('data-draft'));
+    render();
+    main
+      .querySelector('[data-draft][aria-selected="true"]')
+      ?.focus({ preventScroll: true });
+  };
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => showDraft(tab));
+    tab.addEventListener('keydown', (event) => {
+      const next = {
+        ArrowLeft: tabs.at(index - 1),
+        ArrowRight: tabs[(index + 1) % tabs.length],
+        Home: tabs[0],
+        End: tabs.at(-1),
+      }[event.key];
+      if (!next) return;
+      event.preventDefault();
+      showDraft(next);
     });
   });
+}
+
+/** Draw the room again and leave the keyboard where it was. */
+function renderInPlace() {
+  const from = document.activeElement?.closest('.council [role]');
+  render();
+  if (!from) return;
+  const target = from.matches('[role="tabpanel"]')
+    ? '[role="tabpanel"]'
+    : '[data-draft][aria-selected="true"]';
+  main.querySelector(target)?.focus({ preventScroll: true });
+}
+
+/**
+ * An opinion arrived. While another one is being read only the table changes:
+ * a full render would drop the text the reader has selected.
+ */
+function paintArrival() {
+  const seats = main.querySelector('.council .seats');
+  if (!seats) {
+    renderInPlace();
+    return;
+  }
+  const focused = seats.contains(document.activeElement);
+  const { scrollLeft } = seats;
+  seats.outerHTML = seatsHtml(activeCandidate());
+  bindSeats();
+  const drawn = main.querySelector('.council .seats');
+  drawn.scrollLeft = scrollLeft;
+  if (focused) {
+    drawn.querySelector('[aria-selected="true"]').focus({ preventScroll: true });
+  }
+  document.getElementById('round-status').textContent = roundStatusText();
+}
+
+function bindCouncil(c) {
+  bindSeats();
 
   main.querySelectorAll('[data-select]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
         state.error = '';
-        state.loading = true;
+        state.choosing = true;
         snapshotComposer();
         render();
         const data = await api(`/api/conversations/${c.id}/select`, {
@@ -1731,21 +2122,14 @@ function bindCouncil(c) {
           }),
         });
         state.messages = data.messages;
-        state.roundCandidates = data.roundCandidates || [];
-        state.pendingCandidates =
-          data.pendingCandidates || state.roundCandidates.filter(isPending);
+        mergeRound(data.roundCandidates);
         if (data.discardedCandidates) {
           state.discardedCandidates = data.discardedCandidates;
-        }
-        const still = state.roundCandidates.find(isPending);
-        state.draftTabId = Number(btn.getAttribute('data-select'));
-        if (!state.roundCandidates.some((x) => x.id === state.draftTabId) && still) {
-          state.draftTabId = still.id;
         }
       } catch (err) {
         state.error = err.message;
       } finally {
-        state.loading = false;
+        state.choosing = false;
         render();
       }
     });
@@ -1755,7 +2139,7 @@ function bindCouncil(c) {
     btn.addEventListener('click', async () => {
       try {
         state.error = '';
-        state.loading = true;
+        state.choosing = true;
         snapshotComposer();
         render();
         const data = await api(`/api/conversations/${c.id}/unselect`, {
@@ -1765,17 +2149,14 @@ function bindCouncil(c) {
           }),
         });
         state.messages = data.messages;
-        state.roundCandidates = data.roundCandidates || [];
-        state.pendingCandidates =
-          data.pendingCandidates || state.roundCandidates.filter(isPending);
+        mergeRound(data.roundCandidates);
         if (data.discardedCandidates) {
           state.discardedCandidates = data.discardedCandidates;
         }
-        state.draftTabId = Number(btn.getAttribute('data-unselect'));
       } catch (err) {
         state.error = err.message;
       } finally {
-        state.loading = false;
+        state.choosing = false;
         render();
       }
     });
@@ -1805,20 +2186,66 @@ function bindCouncil(c) {
   });
 }
 
+/** What the thread is showing. While it stays the same, so does the scroll. */
+function threadKey() {
+  return [
+    state.conversation.id,
+    state.roomTab,
+    activeCandidate()?.id ??
+      `${roomAsking() ? 'asking' : 'messages'}-${state.messages.length}`,
+  ].join(':');
+}
+
+/** Distance scrolled, counted from the council: choosing adds messages above. */
+function readThreadScroll() {
+  const thread = document.getElementById('thread');
+  if (!thread) return null;
+  const anchor = thread.querySelector('.council')?.offsetTop ?? 0;
+  return { key: thread.dataset.key, offset: thread.scrollTop - anchor };
+}
+
+/** An opinion opens at its beginning; a plain conversation, at its end. */
+function placeThread(previous) {
+  const thread = document.getElementById('thread');
+  const council = thread.querySelector('.council');
+  const anchor = council?.offsetTop ?? 0;
+  if (previous?.key === thread.dataset.key) {
+    thread.scrollTop = anchor + previous.offset;
+  } else if (council) {
+    thread.scrollTop = anchor;
+  } else if (state.roomTab === 'conversation') {
+    thread.scrollTop = thread.scrollHeight;
+  }
+  const tab = council?.querySelector('[aria-selected="true"]');
+  if (tab) {
+    const seats = tab.parentElement;
+    seats.scrollLeft =
+      tab.offsetLeft - (seats.clientWidth - tab.offsetWidth) / 2;
+  }
+}
+
 function renderRoomView() {
   const c = state.conversation;
+  const previousScroll = readThreadScroll();
   const tab = state.roomTab || 'conversation';
   const round = state.roundCandidates || [];
   const discarded = state.discardedCandidates || [];
   const hasPending = hasPendingChoices(round);
-  const emptyThread = state.messages.length === 0 && round.length === 0;
+  const asking = roomAsking();
+  const emptyThread =
+    state.messages.length === 0 && round.length === 0 && !asking;
+  const centered =
+    tab === 'discarded' ? discarded.length === 0 : emptyThread;
+  const error = state.error
+    ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>`
+    : '';
 
   const messagesHtml = state.messages
     .map((msg) => {
       const who = msg.role === 'user' ? 'Tú' : msg.mentor_name || 'Sofista';
       const cls = msg.role === 'user' ? 'user' : 'mentor';
       return `<article class="msg ${cls}">
-        <div class="who">${escapeHtml(who)}</div>
+        <div class="${msg.role === 'user' ? 'sr-only' : 'wired'}">${escapeHtml(who)}</div>
         ${messageImagesHtml(msg)}
         ${msg.content ? `<div class="body md">${renderMarkdown(msg.content)}</div>` : ''}
       </article>`;
@@ -1829,37 +2256,30 @@ function renderRoomView() {
     tab === 'discarded'
       ? discardedHtml(discarded)
       : emptyThread
-        ? state.mentors.length === 0
-          ? `<p class="hint-line">Elige modelos.</p>`
-          : ''
-        : `${messagesHtml}${
-            state.loading ? `<p class="status-line">Consultando…</p>` : ''
+        ? `${error}${emptyRoomHtml()}`
+        : `${messagesHtml}${error}${
+            asking && !asking.started ? askingHtml(asking) : ''
           }${
-            state.error
-              ? `<p class="error">${escapeHtml(state.error)}</p>`
-              : ''
-          }${councilHtml(round, hasPending)}`;
+            asking && round.length === 0
+              ? deliberatingHtml()
+              : councilHtml(round, hasPending)
+          }`;
 
   const showComposer = tab !== 'discarded';
 
   main.innerHTML = `
     <div class="canvas">
-      <header class="room-head">
-        ${roomHeadMenuHtml()}
-        <input id="room-title" class="room-title" value="${escapeHtml(c.title)}" ${
-          state.loading ? 'disabled' : ''
+      <header class="head">
+        ${headMenuHtml()}
+        <input type="text" id="room-title" class="room-title" aria-label="Título de la sala" autocomplete="off" value="${escapeHtml(c.title)}" ${
+          isBusy() ? 'disabled' : ''
         } />
-        <button type="button" class="btn ghost icon-only btn-params" id="btn-params" aria-label="Parámetros">
-          ${ICON_EQ}
+        <button type="button" class="btn plain icon-only btn-params" id="btn-params" aria-label="Mostrar parámetros">
+          ${ICON_PANEL_RIGHT}
         </button>
       </header>
-      <div class="thread" id="thread">
-        <div class="thread-inner">
-          ${
-            tab === 'conversation' && emptyThread && state.error
-              ? `<p class="error">${escapeHtml(state.error)}</p>`
-              : ''
-          }
+      <div class="thread" id="thread" data-key="${threadKey()}">
+        <div class="thread-inner ${centered ? 'is-empty' : ''}">
           ${threadBody}
         </div>
       </div>
@@ -1867,8 +2287,8 @@ function renderRoomView() {
         showComposer
           ? `<div class="composer-dock">
               ${
-                hasPending
-                  ? `<p class="status-line warn">Elige o Continuar para seguir.</p>`
+                round.length > 0
+                  ? `<p class="status-line" id="round-status" role="status">${escapeHtml(roundStatusText())}</p>`
                   : ''
               }
               ${composerHtml()}
@@ -1882,11 +2302,10 @@ function renderRoomView() {
   renderParams(hasPending);
   bindComposer();
   bindCouncil(c);
-
-  const thread = document.getElementById('thread');
-  if (thread && tab === 'conversation') {
-    thread.scrollTop = thread.scrollHeight;
-  }
+  document
+    .getElementById('btn-seat')
+    ?.addEventListener('click', () => openModelsModal());
+  placeThread(previousScroll);
 }
 
 function render() {

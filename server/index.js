@@ -63,6 +63,10 @@ app.get('/vendor/dompurify/purify.es.mjs', (_req, res) => {
   res.type('application/javascript');
   res.sendFile(path.join(rootDir, 'node_modules/dompurify/dist/purify.es.mjs'));
 });
+app.get('/reasoning.js', (_req, res) => {
+  res.type('application/javascript');
+  res.sendFile(path.join(__dirname, 'reasoning.js'));
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({

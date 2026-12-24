@@ -4,7 +4,7 @@ Consejo local de mentores vía [OpenRouter](https://openrouter.ai). Varios model
 
 ## Requisitos
 
-- Node.js 20+
+- Node.js 22+
 - Una API key de OpenRouter
 
 ## Arranque

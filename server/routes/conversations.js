@@ -10,7 +10,7 @@ import {
   addMentors,
   deleteMentor,
   updateConversation,
-  updateMentorName,
+  updateMentor,
   getRoundCandidates,
   countOpenRoundChoices,
   getDiscardedCandidates,
@@ -179,6 +179,7 @@ router.put(
         id: m.id,
         name: m.name,
         model_id: m.model_id,
+        reasoning_effort: m.reasoning_effort,
       })),
     });
     res.json({
@@ -216,6 +217,7 @@ router.post(
         id: m.id,
         name: m.name,
         model_id: m.model_id,
+        reasoning_effort: m.reasoning_effort,
       })),
     });
     const round = getRoundCandidates(id);
@@ -239,15 +241,26 @@ router.patch(
       conversationLog(conversationId, 'mentor.rename', { found: false });
       return res.status(404).json({ error: 'Conversación no encontrada' });
     }
-    const { name } = req.body || {};
-    if (!name || !String(name).trim()) {
+    const body = req.body || {};
+    const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
+    const hasEffort = Object.prototype.hasOwnProperty.call(
+      body,
+      'reasoning_effort'
+    );
+    if (!hasName && !hasEffort) {
+      return res.status(400).json({ error: 'Nada que actualizar' });
+    }
+    if (hasName && !String(body.name || '').trim()) {
       conversationLog(conversationId, 'mentor.rename', {
         rejected: 'empty_name',
         mentorId,
       });
       return res.status(400).json({ error: 'El nombre es obligatorio' });
     }
-    const mentor = updateMentorName(mentorId, conversationId, name);
+    const mentor = updateMentor(mentorId, conversationId, {
+      ...(hasName ? { name: body.name } : {}),
+      ...(hasEffort ? { reasoning_effort: body.reasoning_effort } : {}),
+    });
     if (!mentor) {
       conversationLog(conversationId, 'mentor.rename', {
         found: false,
@@ -255,10 +268,11 @@ router.patch(
       });
       return res.status(404).json({ error: 'Sofista no encontrado' });
     }
-    conversationLog(conversationId, 'mentor.renamed', {
+    conversationLog(conversationId, 'mentor.updated', {
       mentorId: mentor.id,
       name: mentor.name,
       model_id: mentor.model_id,
+      reasoning_effort: mentor.reasoning_effort,
     });
     res.json({ mentor });
   })

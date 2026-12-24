@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_MENTORS } from './constants.js';
+import { normalizeReasoningEffort } from './reasoning.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, '..');
@@ -92,6 +93,9 @@ db.exec(`
 `);
 
 ensureColumn('messages', 'speaker_name', 'TEXT');
+ensureColumn('mentors', 'reasoning_effort', 'TEXT');
+
+const MENTOR_COLUMNS = `id, conversation_id, name, model_id, reasoning_effort, sort_order`;
 
 const CANDIDATE_COLUMNS = `
   c.id, c.conversation_id, c.user_message_id, c.mentor_id, c.message_id,
@@ -263,7 +267,7 @@ export function deleteConversation(id) {
 export function getMentors(conversationId) {
   return db
     .prepare(
-      `SELECT id, conversation_id, name, model_id, sort_order
+      `SELECT ${MENTOR_COLUMNS}
        FROM mentors
        WHERE conversation_id = ?
        ORDER BY sort_order ASC, id ASC`
@@ -278,11 +282,15 @@ export function normalizeMentorInput(mentors) {
     const model_id = String(m?.model_id || '').trim();
     if (!model_id || seen.has(model_id)) continue;
     seen.add(model_id);
-    out.push({
+    const item = {
       model_id,
       name: m.name,
       sort_order: m.sort_order,
-    });
+    };
+    if (Object.prototype.hasOwnProperty.call(m, 'reasoning_effort')) {
+      item.reasoning_effort = normalizeReasoningEffort(m.reasoning_effort);
+    }
+    out.push(item);
   }
   return out;
 }
@@ -303,11 +311,14 @@ export function replaceMentors(conversationId, mentors) {
     }
 
     const insert = db.prepare(
-      `INSERT INTO mentors (conversation_id, name, model_id, sort_order)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO mentors (conversation_id, name, model_id, reasoning_effort, sort_order)
+       VALUES (?, ?, ?, ?, ?)`
     );
     const update = db.prepare(
       `UPDATE mentors SET name = ?, sort_order = ? WHERE id = ?`
+    );
+    const updateEffort = db.prepare(
+      `UPDATE mentors SET name = ?, reasoning_effort = ?, sort_order = ? WHERE id = ?`
     );
     const remaining = new Map(
       getMentors(conversationId).map((m) => [m.model_id, m])
@@ -317,8 +328,19 @@ export function replaceMentors(conversationId, mentors) {
       const name = String(m.name || `Sofista ${index + 1}`).trim() || `Sofista ${index + 1}`;
       const sort = Number.isFinite(m.sort_order) ? m.sort_order : index;
       const found = remaining.get(m.model_id);
-      if (found) update.run(name, sort, found.id);
-      else insert.run(conversationId, name, m.model_id, sort);
+      if (found && m.reasoning_effort === undefined) {
+        update.run(name, sort, found.id);
+      } else if (found) {
+        updateEffort.run(name, m.reasoning_effort, sort, found.id);
+      } else {
+        insert.run(
+          conversationId,
+          name,
+          m.model_id,
+          m.reasoning_effort ?? null,
+          sort
+        );
+      }
     });
 
     touchConversation(conversationId);
@@ -339,8 +361,8 @@ export function addMentors(conversationId, mentors) {
       });
     }
     const insert = db.prepare(
-      `INSERT INTO mentors (conversation_id, name, model_id, sort_order)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO mentors (conversation_id, name, model_id, reasoning_effort, sort_order)
+       VALUES (?, ?, ?, ?, ?)`
     );
     let sort =
       existing.reduce(
@@ -350,7 +372,13 @@ export function addMentors(conversationId, mentors) {
     fresh.forEach((m) => {
       const name =
         String(m.name || `Sofista ${sort + 1}`).trim() || `Sofista ${sort + 1}`;
-      insert.run(conversationId, name, m.model_id, sort);
+      insert.run(
+        conversationId,
+        name,
+        m.model_id,
+        m.reasoning_effort ?? null,
+        sort
+      );
       sort += 1;
     });
     touchConversation(conversationId);
@@ -359,15 +387,30 @@ export function addMentors(conversationId, mentors) {
   return add(items);
 }
 
-export function updateMentorName(mentorId, conversationId, name) {
-  const result = db
+export function updateMentor(mentorId, conversationId, patch = {}) {
+  const current = db
     .prepare(
-      `UPDATE mentors SET name = ?
-       WHERE id = ? AND conversation_id = ?`
+      `SELECT ${MENTOR_COLUMNS}
+       FROM mentors WHERE id = ? AND conversation_id = ?`
     )
-    .run(String(name).trim(), mentorId, conversationId);
-  if (result.changes === 0) return null;
-  return db.prepare(`SELECT * FROM mentors WHERE id = ?`).get(mentorId);
+    .get(mentorId, conversationId);
+  if (!current) return null;
+  const name =
+    patch.name !== undefined ? String(patch.name).trim() : current.name;
+  if (!name) {
+    throw Object.assign(new Error('El nombre es obligatorio'), { status: 400 });
+  }
+  const reasoning_effort =
+    patch.reasoning_effort !== undefined
+      ? normalizeReasoningEffort(patch.reasoning_effort)
+      : current.reasoning_effort;
+  db.prepare(
+    `UPDATE mentors SET name = ?, reasoning_effort = ?
+     WHERE id = ? AND conversation_id = ?`
+  ).run(name, reasoning_effort, mentorId, conversationId);
+  return db
+    .prepare(`SELECT ${MENTOR_COLUMNS} FROM mentors WHERE id = ?`)
+    .get(mentorId);
 }
 
 export function deleteMentor(conversationId, mentorId) {

@@ -1,7 +1,15 @@
 import { getApiKey, hasApiKey } from './env.js';
+import {
+  applicableEffort,
+  completionPlan,
+  normalizeReasoningEffort,
+  publicReasoning,
+  timeoutForEffort,
+} from './reasoning.js';
 
 const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
 const DEFAULT_TIMEOUT_MS = 90_000;
+const CATALOG_TTL_MS = 5 * 60 * 1000;
 
 function openRouterReferer() {
   const port = Number(process.env.PORT) || 3847;
@@ -47,7 +55,28 @@ export function requireApiKey() {
   }
 }
 
-export async function listModels(query = '') {
+let catalogCache = null;
+let catalogCachedAt = 0;
+let catalogFlight = null;
+
+function completionCapOf(model) {
+  const cap = Number(model?.top_provider?.max_completion_tokens);
+  if (!Number.isFinite(cap) || cap < 1) return null;
+  return Math.floor(cap);
+}
+
+function mapCatalogModel(model) {
+  return {
+    id: model.id,
+    name: model.name || model.id,
+    context_length: model.context_length ?? null,
+    pricing: model.pricing ?? null,
+    max_completion_tokens: completionCapOf(model),
+    reasoning: publicReasoning(model.reasoning),
+  };
+}
+
+async function fetchCatalog() {
   requireApiKey();
   const res = await fetchWithTimeout(`${OPENROUTER_BASE}/models`, {
     method: 'GET',
@@ -60,21 +89,47 @@ export async function listModels(query = '') {
     throw err;
   }
   const data = await res.json();
-  let models = Array.isArray(data.data) ? data.data : [];
+  const models = Array.isArray(data.data) ? data.data : [];
+  return models.map(mapCatalogModel);
+}
+
+function loadCatalog() {
+  if (catalogCache && Date.now() - catalogCachedAt < CATALOG_TTL_MS) {
+    return Promise.resolve(catalogCache);
+  }
+  if (catalogFlight) return catalogFlight;
+  catalogFlight = fetchCatalog()
+    .then((models) => {
+      catalogCache = models;
+      catalogCachedAt = Date.now();
+      return models;
+    })
+    .finally(() => {
+      catalogFlight = null;
+    });
+  return catalogFlight;
+}
+
+export async function listModels(query = '') {
+  let models = await loadCatalog();
   const q = String(query || '').trim().toLowerCase();
   if (q) {
-    models = models.filter((m) => {
-      const id = String(m.id || '').toLowerCase();
-      const name = String(m.name || '').toLowerCase();
+    models = models.filter((model) => {
+      const id = String(model.id || '').toLowerCase();
+      const name = String(model.name || '').toLowerCase();
       return id.includes(q) || name.includes(q);
     });
   }
-  return models.map((m) => ({
-    id: m.id,
-    name: m.name || m.id,
-    context_length: m.context_length ?? null,
-    pricing: m.pricing ?? null,
-  }));
+  return models;
+}
+
+async function lookupModel(modelId) {
+  try {
+    const models = await loadCatalog();
+    return models.find((model) => model.id === modelId) || null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildSystemPrompt({ mentorName, language }) {
@@ -86,7 +141,8 @@ export function buildSystemPrompt({ mentorName, language }) {
     'Do not say you are an AI model, a language model, or software.',
     'Do not mention competing AI companies, or model brands.',
     'Treat everyone in the transcript as people in the room.',
-    'Be concise, thoughtful, and helpful. Offer one clear opinion or piece of advice.',
+    'Stay on the question in front of you. Keep one lucid line of thought: no digressions, no filler, and no performative hedging.',
+    'Match the depth to the point. A simple point stays short. When the point is complex, explain it fully, with reasons, distinctions, and a clear conclusion.',
     respondIn,
   ].join(' ');
 }
@@ -107,32 +163,68 @@ export function buildRoomTranscript(messages) {
   return lines.join('\n\n');
 }
 
-export async function chatCompletion({
+export function buildChatRequest({
   model,
   mentorName,
   language,
   messages,
+  reasoningEffort = null,
+  maxCompletion = null,
 }) {
-  requireApiKey();
   const system = buildSystemPrompt({ mentorName, language });
   const transcript = buildRoomTranscript(messages);
   const userContent = transcript
     ? `Here is the conversation so far in the mentorship room:\n\n${transcript}\n\nNow reply as ${mentorName} with your next contribution.`
     : `The mentorship room is just starting. Reply as ${mentorName} with your opening contribution.`;
+  const plan = completionPlan(
+    normalizeReasoningEffort(reasoningEffort),
+    maxCompletion
+  );
+  const body = {
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: userContent },
+    ],
+    temperature: 0.7,
+    max_tokens: plan.maxTokens,
+  };
+  if (plan.effort) {
+    body.reasoning = { effort: plan.effort, exclude: true };
+  }
+  return body;
+}
 
-  const res = await fetchWithTimeout(`${OPENROUTER_BASE}/chat/completions`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: userContent },
-      ],
-      temperature: 0.7,
-      max_tokens: 4096,
-    }),
+export async function chatCompletion({
+  model,
+  mentorName,
+  language,
+  messages,
+  reasoningEffort = null,
+}) {
+  requireApiKey();
+  const known = await lookupModel(model);
+  const effort = known
+    ? applicableEffort(reasoningEffort, known.reasoning)
+    : normalizeReasoningEffort(reasoningEffort);
+  const body = buildChatRequest({
+    model,
+    mentorName,
+    language,
+    messages,
+    reasoningEffort: effort,
+    maxCompletion: known?.max_completion_tokens ?? null,
   });
+
+  const res = await fetchWithTimeout(
+    `${OPENROUTER_BASE}/chat/completions`,
+    {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    },
+    timeoutForEffort(body.reasoning?.effort || null)
+  );
 
   if (!res.ok) {
     const text = await res.text();

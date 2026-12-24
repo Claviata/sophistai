@@ -330,3 +330,74 @@ test('sweepOrphanUserMessages deletes user turns with no candidates', () => {
   sweepOrphanUserMessages();
   assert.equal(getMessages(conv.id).length, 0);
 });
+
+test('each mentor keeps its own reasoning effort', async () => {
+  const conv = createConversation({ title: 'Esfuerzo' });
+  const mentors = replaceMentors(conv.id, [
+    { model_id: 'model/a', name: 'Ada', reasoning_effort: 'max' },
+    { model_id: 'model/b', name: 'Bea' },
+  ]);
+  assert.equal(mentors[0].reasoning_effort, 'max');
+  assert.equal(mentors[1].reasoning_effort, null);
+
+  const renamed = replaceMentors(conv.id, [
+    { model_id: 'model/a', name: 'Ada Prime' },
+    { model_id: 'model/b', name: 'Bea', reasoning_effort: 'low' },
+  ]);
+  assert.equal(
+    renamed.find((m) => m.model_id === 'model/a').reasoning_effort,
+    'max'
+  );
+  assert.equal(
+    renamed.find((m) => m.model_id === 'model/b').reasoning_effort,
+    'low'
+  );
+  assert.throws(
+    () =>
+      replaceMentors(conv.id, [
+        { model_id: 'model/a', name: 'Ada', reasoning_effort: 'turbo' },
+      ]),
+    /no válido/
+  );
+
+  await withMentorsApp(async (base) => {
+    const ada = renamed.find((m) => m.model_id === 'model/a');
+    const res = await fetch(
+      `${base}/api/conversations/${conv.id}/mentors/${ada.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasoning_effort: 'high' }),
+      }
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.mentor.name, 'Ada Prime');
+    assert.equal(data.mentor.reasoning_effort, 'high');
+
+    const cleared = await fetch(
+      `${base}/api/conversations/${conv.id}/mentors/${ada.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasoning_effort: null }),
+      }
+    );
+    assert.equal(cleared.status, 200);
+    const clearedData = await cleared.json();
+    assert.equal(clearedData.mentor.reasoning_effort, null);
+
+    const kept = replaceMentors(conv.id, [
+      { model_id: 'model/a', name: 'Ada Prime', reasoning_effort: null },
+      { model_id: 'model/b', name: 'Bea', reasoning_effort: 'low' },
+    ]);
+    assert.equal(
+      kept.find((m) => m.model_id === 'model/a').reasoning_effort,
+      null
+    );
+    assert.equal(
+      kept.find((m) => m.model_id === 'model/b').reasoning_effort,
+      'low'
+    );
+  });
+});

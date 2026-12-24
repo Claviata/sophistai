@@ -1,5 +1,6 @@
 import { marked } from '/vendor/marked/marked.esm.js';
 import DOMPurify from '/vendor/dompurify/purify.es.mjs';
+import { chooseReasoningEffort } from '/reasoning.js';
 
 const appEl = document.getElementById('app');
 const main = document.getElementById('main');
@@ -28,6 +29,20 @@ const deleteCopy = document.getElementById('delete-copy');
 
 const LANG_KEY = 'sophistai.language';
 const MAX_MENTORS = 8;
+const EFFORT_LABELS = {
+  max: 'Máximo',
+  xhigh: 'Muy alto',
+  high: 'Alto',
+  medium: 'Medio',
+  low: 'Bajo',
+  minimal: 'Mínimo',
+  none: 'Ninguno',
+};
+let catalogPromise = null;
+let catalogFailed = false;
+let catalogLoaded = false;
+let reconcilePromise = null;
+let reconcileFailed = false;
 const ROOM_HASH_RE = /^#\/c\/(\d+)$/;
 
 const ICON_MENU = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>`;
@@ -56,6 +71,7 @@ const state = {
   modelsCache: [],
   selectedModelIds: new Set(),
   modelsLoading: false,
+  catalogError: '',
   keyRequired: false,
   sidebarQuery: '',
   sidebarCollapsed: window.matchMedia('(max-width: 768px)').matches,
@@ -397,16 +413,10 @@ modelsConfirm.addEventListener('click', async () => {
     return;
   }
 
-  const existingByModel = new Map(
-    state.mentors.map((m) => [m.model_id, m.name])
-  );
+  const existingByModel = new Map(state.mentors.map((m) => [m.model_id, m]));
 
   const mentors = (modelsModalMode === 'invite' ? invitees : selected).map(
-    (m, index) => ({
-      model_id: m.id,
-      name: existingByModel.get(m.id) || defaultMentorName(m, index),
-      sort_order: index,
-    })
+    (m, index) => mentorPayload(m, index, existingByModel.get(m.id))
   );
 
   try {
@@ -485,6 +495,156 @@ function selectedModelCaption(mentor) {
     return `${cached.name} · ${id}`;
   }
   return id;
+}
+
+function effortChoices(model) {
+  const efforts = model?.reasoning?.supported_efforts;
+  if (!Array.isArray(efforts)) return null;
+  const choices = efforts.filter((effort) =>
+    Object.prototype.hasOwnProperty.call(EFFORT_LABELS, effort)
+  );
+  return choices.length ? choices : null;
+}
+
+function defaultEffortFor(model) {
+  const choices = effortChoices(model);
+  if (!choices) return null;
+  const preferred = model.reasoning?.default_effort;
+  if (preferred && choices.includes(preferred)) return preferred;
+  if (choices.includes('medium')) return 'medium';
+  return choices[0];
+}
+
+function effortLabel(effort) {
+  return EFFORT_LABELS[effort] || effort;
+}
+
+function mentorPayload(model, index, previous) {
+  const choices = effortChoices(model);
+  const reasoning_effort = choices
+    ? chooseReasoningEffort(
+        previous ? previous.reasoning_effort : undefined,
+        choices,
+        defaultEffortFor(model)
+      )
+    : null;
+  return {
+    model_id: model.id,
+    name: previous?.name || defaultMentorName(model, index),
+    sort_order: index,
+    reasoning_effort,
+  };
+}
+
+function rememberModels(models) {
+  state.modelsCache = models || [];
+  catalogLoaded = true;
+  catalogFailed = false;
+  state.catalogError = '';
+}
+
+function ensureModelCatalog() {
+  if (
+    state.modelsCache.length ||
+    catalogLoaded ||
+    !state.apiKeyConfigured ||
+    catalogPromise ||
+    catalogFailed
+  ) {
+    return;
+  }
+  catalogPromise = api('/api/models')
+    .then((data) => {
+      rememberModels(data.models || []);
+    })
+    .catch((err) => {
+      catalogFailed = true;
+      state.catalogError = err.message || 'No se pudo cargar el catálogo';
+    })
+    .finally(() => {
+      catalogPromise = null;
+      if (state.view === 'room') render();
+    });
+}
+
+function retryModelCatalog() {
+  catalogFailed = false;
+  catalogLoaded = false;
+  state.catalogError = '';
+  ensureModelCatalog();
+  render();
+}
+
+function modelForMentor(mentor) {
+  return state.modelsCache.find((item) => item.id === mentor.model_id) || null;
+}
+
+function resolvedEffort(mentor, model) {
+  if (!model) return mentor.reasoning_effort ?? null;
+  const choices = effortChoices(model);
+  if (!choices) return null;
+  return chooseReasoningEffort(
+    mentor.reasoning_effort ?? null,
+    choices,
+    defaultEffortFor(model)
+  );
+}
+
+function reconcileEfforts() {
+  if (
+    !state.modelsCache.length ||
+    reconcilePromise ||
+    reconcileFailed ||
+    state.loading
+  ) {
+    return;
+  }
+  const fixes = [];
+  for (const mentor of state.mentors) {
+    const next = resolvedEffort(mentor, modelForMentor(mentor));
+    if (next !== (mentor.reasoning_effort ?? null)) {
+      fixes.push({ id: mentor.id, reasoning_effort: next });
+    }
+  }
+  if (fixes.length === 0) return;
+  reconcilePromise = Promise.all(
+    fixes.map((fix) => saveMentorEffort(fix.id, fix.reasoning_effort))
+  )
+    .then(() => {
+      reconcileFailed = false;
+    })
+    .catch((err) => {
+      reconcileFailed = true;
+      state.error = err.message;
+    })
+    .finally(() => {
+      reconcilePromise = null;
+      if (state.view === 'room') render();
+    });
+}
+
+function effortControlHtml(mentor, busy) {
+  if (state.catalogError || !state.modelsCache.length) {
+    return '';
+  }
+  const model = modelForMentor(mentor);
+  const choices = effortChoices(model);
+  if (!choices) return '';
+  const current = resolvedEffort(mentor, model) || '';
+  const options = [
+    `<option value="" ${current === '' ? 'selected' : ''}>Por defecto</option>`,
+    ...choices.map(
+      (effort) =>
+        `<option value="${escapeHtml(effort)}" ${
+          effort === current ? 'selected' : ''
+        }>${escapeHtml(effortLabel(effort))}</option>`
+    ),
+  ].join('');
+  return `<label class="chip-effort">Pensamiento
+    <select data-effort="${mentor.id}" aria-label="Nivel de pensamiento de ${escapeHtml(
+      mentor.name
+    )}" ${busy ? 'disabled' : ''}>${options}</select>
+  </label>`;
 }
 
 function defaultMentorName(model, index) {
@@ -611,10 +771,14 @@ async function openModelsModal({ invite = false } = {}) {
 
   try {
     const data = await api('/api/models');
-    state.modelsCache = data.models || [];
+    rememberModels(data.models || []);
     modelsStatus.textContent = `${state.modelsCache.length} modelos`;
   } catch (err) {
-    state.modelsCache = [];
+    if (!state.modelsCache.length) {
+      catalogFailed = true;
+      state.catalogError = err.message || 'No se pudo cargar el catálogo';
+      if (state.view === 'room') render();
+    }
     modelsStatus.textContent = err.message;
   } finally {
     state.modelsLoading = false;
@@ -626,6 +790,18 @@ function askDelete(conversation) {
   state.deleteId = conversation.id;
   deleteCopy.textContent = `Se eliminará «${conversation.title}».`;
   deleteDialog.showModal();
+}
+
+async function saveMentorEffort(mentorId, reasoningEffort) {
+  const data = await api(
+    `/api/conversations/${state.conversation.id}/mentors/${mentorId}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ reasoning_effort: reasoningEffort }),
+    }
+  );
+  const idx = state.mentors.findIndex((m) => m.id === mentorId);
+  if (idx >= 0) state.mentors[idx] = data.mentor;
 }
 
 async function saveMentorName(mentorId, name) {
@@ -877,6 +1053,24 @@ function bindParams() {
     });
   });
 
+  paramsBody.querySelector('[data-retry-catalog]')?.addEventListener('click', () => {
+    retryModelCatalog();
+  });
+
+  paramsBody.querySelectorAll('[data-effort]').forEach((select) => {
+    select.addEventListener('change', async () => {
+      try {
+        await saveMentorEffort(
+          Number(select.getAttribute('data-effort')),
+          select.value || null
+        );
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
+    });
+  });
+
   paramsBody.querySelectorAll('[data-remove-mentor]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
@@ -920,6 +1114,8 @@ function renderParams(hasPending) {
   const discardedLabel = viewingDiscarded
     ? 'Volver'
     : `Ver descartadas${discarded.length ? ` (${discarded.length})` : ''}`;
+  if (state.mentors.length > 0) ensureModelCatalog();
+  if (state.modelsCache.length) reconcileEfforts();
   const canRemove = state.mentors.length > 1 && !busy;
   const canInvite = !busy && state.mentors.length < MAX_MENTORS;
   const chips =
@@ -941,6 +1137,7 @@ function renderParams(hasPending) {
                 </button>
               </div>
               <span class="chip-model">${escapeHtml(selectedModelCaption(m))}</span>
+              ${effortControlHtml(m, busy)}
             </div>`
             )
             .join('')}
@@ -963,6 +1160,14 @@ function renderParams(hasPending) {
           ${ICON_PLUS}
         </button>
       </div>
+      ${
+        state.catalogError
+          ? `<p class="chip-effort-pending">${escapeHtml(state.catalogError)}</p>
+             <button type="button" class="btn ghost" data-retry-catalog>Reintentar</button>`
+          : !state.modelsCache.length && state.mentors.length
+            ? `<p class="chip-effort-pending">Pensamiento…</p>`
+            : ''
+      }
       ${chips}
     </div>
     <button type="button" class="btn ghost btn-block" id="btn-models" ${

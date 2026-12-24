@@ -15,6 +15,7 @@ import {
 } from '../db.js';
 import { conversationLog } from '../debug.js';
 import { buildSystemPrompt, buildRoomTranscript, chatCompletion } from '../openrouter.js';
+import { shouldRetryMentorError } from '../reasoning.js';
 import {
   beginConversationTurn,
   endConversationTurn,
@@ -50,6 +51,7 @@ function completeMentor(conversation, history, conversationId, userMessage, ment
     mentorId: mentor.id,
     mentorName: mentor.name,
     modelId: mentor.model_id,
+    reasoningEffort: mentor.reasoning_effort || null,
     userMessageId: userMessage.id,
     system,
     transcript,
@@ -60,6 +62,7 @@ function completeMentor(conversation, history, conversationId, userMessage, ment
     mentorName: mentor.name,
     language: conversation.language,
     messages: history,
+    reasoningEffort: mentor.reasoning_effort,
   }).then((text) => {
     conversationLog(conversationId, 'mentor.response', {
       mentorId: mentor.id,
@@ -82,6 +85,7 @@ async function fanOutMentors(mentors, conversation, history, conversationId, use
   results = await Promise.all(
     results.map(async (result, index) => {
       if (result.status === 'fulfilled') return result;
+      if (!shouldRetryMentorError(result.reason)) return result;
       try {
         const value = await completeMentor(
           conversation,
@@ -162,6 +166,7 @@ router.post('/turns', async (req, res) => {
           id: m.id,
           name: m.name,
           model_id: m.model_id,
+          reasoning_effort: m.reasoning_effort || null,
         })),
         historyLength: history.length,
         language: conversation.language,

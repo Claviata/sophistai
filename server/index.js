@@ -15,6 +15,11 @@ import conversationsRouter, {
   modelsHandler,
 } from './routes/conversations.js';
 import turnsRouter from './routes/turns.js';
+import attachmentsRouter from './routes/attachments.js';
+import memoryRouter from './routes/memory.js';
+import projectsRouter from './routes/projects.js';
+import mcpRouter from './routes/mcp.js';
+import { closeAll } from './mcp.js';
 
 loadEnv();
 
@@ -23,7 +28,6 @@ const publicDir = path.join(rootDir, 'public');
 const app = express();
 const PORT = Number(process.env.PORT) || 3847;
 
-app.use(express.json({ limit: '1mb' }));
 
 const HOST = process.env.HOST || '127.0.0.1';
 assertBindAllowed(HOST);
@@ -31,6 +35,10 @@ assertBindAllowed(HOST);
 const liveReload = attachLiveReload(app, publicDir);
 
 app.use(originGuard(HOST, PORT));
+
+// Before the JSON parser: it reads the raw bytes itself.
+app.use('/api/conversations/:id/attachments', attachmentsRouter);
+app.use(express.json({ limit: '1mb' }));
 
 app.use((req, res, next) => {
   if (!isDebugEnabled() || !req.path.startsWith('/api/')) {
@@ -79,7 +87,10 @@ app.get('/api/health', (_req, res) => {
 
 app.use('/api/settings', settingsRouter);
 app.get('/api/models', modelsHandler);
+app.use('/api/projects', projectsRouter);
+app.use('/api/mcp', mcpRouter);
 app.use('/api/conversations', conversationsRouter);
+app.use('/api/conversations/:id/memory', memoryRouter);
 app.use('/api/conversations/:id', turnsRouter);
 
 app.use('/api', (_req, res) => {
@@ -89,6 +100,11 @@ app.use('/api', (_req, res) => {
 app.get('/{*splat}', liveReload.sendIndex);
 
 app.use(apiErrorHandler);
+
+// MCP servers we launched are child processes: take them down with us.
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => closeAll().finally(() => process.exit(0)));
+}
 
 app.listen(PORT, HOST, () => {
   console.log(`Sophistaí en http://${HOST}:${PORT}`);

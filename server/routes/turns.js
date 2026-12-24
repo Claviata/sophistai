@@ -12,7 +12,14 @@ import {
   selectCandidate,
   unselectCandidate,
   dismissPendingCandidates,
+  getMemory,
+  getProject,
+  memoryScope,
 } from '../db.js';
+import { MAX_IMAGES_PER_MESSAGE } from '../constants.js';
+import { withImages } from '../images.js';
+import { openToolbox } from '../mcp.js';
+import { runScribe } from '../scribe.js';
 import { conversationLog } from '../debug.js';
 import { buildSystemPrompt, buildRoomTranscript, chatCompletion } from '../openrouter.js';
 import { shouldRetryMentorError } from '../reasoning.js';
@@ -41,10 +48,33 @@ function requireIdle(conversationId, res) {
   return true;
 }
 
-function completeMentor(conversation, history, conversationId, userMessage, mentor) {
+/** What every sofista in the room shares for this turn. */
+async function roomContext(conversation) {
+  const context = {
+    instructions: conversation.project_id
+      ? getProject(conversation.project_id).instructions
+      : '',
+    notebook: getMemory(memoryScope(conversation))?.content || '',
+    toolbox: null,
+    toolErrors: [],
+  };
+  if (conversation.mcp_servers.length === 0) return context;
+  try {
+    context.toolbox = await openToolbox(conversation.mcp_servers);
+    context.toolErrors = context.toolbox.errors;
+  } catch (err) {
+    context.toolErrors = [{ server: 'Órganon', error: err.message }];
+  }
+  return context;
+}
+
+function completeMentor(conversation, context, history, conversationId, userMessage, mentor) {
+  const { instructions, notebook, toolbox } = context;
   const system = buildSystemPrompt({
     mentorName: mentor.name,
     language: conversation.language,
+    instructions,
+    hasTools: Boolean(toolbox?.tools.length),
   });
   const transcript = buildRoomTranscript(history);
   conversationLog(conversationId, 'mentor.request', {
@@ -54,6 +84,7 @@ function completeMentor(conversation, history, conversationId, userMessage, ment
     reasoningEffort: mentor.reasoning_effort || null,
     userMessageId: userMessage.id,
     system,
+    notebook,
     transcript,
   });
   const started = Date.now();
@@ -63,7 +94,10 @@ function completeMentor(conversation, history, conversationId, userMessage, ment
     language: conversation.language,
     messages: history,
     reasoningEffort: mentor.reasoning_effort,
-  }).then((text) => {
+    instructions,
+    notebook,
+    toolbox,
+  }).then(({ text, trace }) => {
     conversationLog(conversationId, 'mentor.response', {
       mentorId: mentor.id,
       mentorName: mentor.name,
@@ -71,15 +105,16 @@ function completeMentor(conversation, history, conversationId, userMessage, ment
       ms: Date.now() - started,
       chars: text.length,
       content: text,
+      tools: trace,
     });
-    return { mentor, text };
+    return { mentor, text, trace };
   });
 }
 
-async function fanOutMentors(mentors, conversation, history, conversationId, userMessage) {
+async function fanOutMentors(mentors, conversation, context, history, conversationId, userMessage) {
   let results = await Promise.allSettled(
     mentors.map((mentor) =>
-      completeMentor(conversation, history, conversationId, userMessage, mentor)
+      completeMentor(conversation, context, history, conversationId, userMessage, mentor)
     )
   );
   results = await Promise.all(
@@ -89,6 +124,7 @@ async function fanOutMentors(mentors, conversation, history, conversationId, use
       try {
         const value = await completeMentor(
           conversation,
+          context,
           history,
           conversationId,
           userMessage,
@@ -115,7 +151,15 @@ router.post('/turns', async (req, res) => {
     }
 
     const content = String(req.body?.content || '').trim();
-    if (!content) {
+    const attachmentIds = [
+      ...new Set([].concat(req.body?.attachment_ids ?? []).map(Number)),
+    ];
+    if (attachmentIds.length > MAX_IMAGES_PER_MESSAGE) {
+      return res.status(400).json({
+        error: `Máximo ${MAX_IMAGES_PER_MESSAGE} imágenes por mensaje`,
+      });
+    }
+    if (!content && attachmentIds.length === 0) {
       conversationLog(conversationId, 'turn.rejected', {
         reason: 'empty_content',
       });
@@ -155,8 +199,16 @@ router.post('/turns', async (req, res) => {
           .json({ error: 'Agrega al menos un sofista a la sala' });
       }
 
-      const userMessage = insertUserMessage(conversationId, content);
-      const history = getMessages(conversationId);
+      const userMessage = insertUserMessage(
+        conversationId,
+        content,
+        attachmentIds
+      );
+      const history = withImages(getMessages(conversationId), conversationId);
+      const context = await roomContext(conversation);
+      // The previous round can no longer change. Not awaited: this turn still
+      // has that round in its transcript.
+      runScribe(conversationId);
 
       conversationLog(conversationId, 'turn.started', {
         userMessageId: userMessage.id,
@@ -175,6 +227,7 @@ router.post('/turns', async (req, res) => {
       const results = await fanOutMentors(
         mentors,
         conversation,
+        context,
         history,
         conversationId,
         userMessage
@@ -231,6 +284,7 @@ router.post('/turns', async (req, res) => {
             userMessageId: userMessage.id,
             mentorId: mentor.id,
             content: result.value.text,
+            toolTrace: result.value.trace,
           });
           candidates.push(candidate);
           conversationLog(conversationId, 'candidate.created', {
@@ -278,6 +332,7 @@ router.post('/turns', async (req, res) => {
         candidates,
         roundCandidates: getRoundCandidates(conversationId),
         errors,
+        toolErrors: context.toolErrors,
       });
     } finally {
       endConversationTurn(conversationId);
@@ -410,6 +465,7 @@ router.post('/dismiss', (req, res) => {
     }
 
     const result = dismissPendingCandidates(conversationId);
+    runScribe(conversationId);
     conversationLog(conversationId, 'dismiss.completed', {
       rejected: result.rejected,
       userMessageId: result.dismissedFromUserMessageId ?? null,

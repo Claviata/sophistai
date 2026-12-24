@@ -24,20 +24,47 @@ La key **no** se guarda en SQLite. El servidor escucha por defecto solo en `127.
 
 1. Crea una sala y elige idioma de la conversación (español o inglés).
 2. **Elegir modelos**: modal con el catálogo de OpenRouter y checkboxes.
-3. Asigna seudónimos a cada mentor.
+3. Cada modelo se sienta con el nombre de un sofista griego. Puedes cambiarlo, pero evita nombres de modelos o empresas: cada uno cree ser la única IA de la mesa y los demás leen ese nombre.
 4. Escribe: todos los mentores responden en paralelo (candidatas).
-5. Selecciona **una o varias** opiniones; cada elegida entra al hilo. **Continuar sin elegir más** archiva el resto en la pestaña **Descartadas** (solo lectura).
+5. Selecciona **una o varias** opiniones; cada elegida entra al hilo. **Continuar sin elegir más** manda el resto al **Lete**, el río del olvido: tú puedes releerlas, los sofistas ya no las recuerdan.
 
 Los system prompts de los mentores están siempre en **inglés**; dentro se indica `Respond in Spanish.` o `Respond in English.` según el idioma de la sala.
+
+### Imágenes
+
+Adjunta, pega o arrastra hasta 4 imágenes por mensaje (PNG, JPEG, WebP o GIF, 8 MB cada una). Los modelos sin visión solo reciben el aviso de que hay una imagen. En cada turno viajan las 12 más recientes de la sala.
+
+### Escuelas
+
+Un proyecto que reúne varias salas, como la Academia o el Liceo. Sus salas comparten instrucciones y memoria. Al eliminar una escuela, sus salas se conservan.
+
+### Hypomnémata: la memoria
+
+Los antiguos llamaban así a sus cuadernos de notas. Elige un modelo como **escribano** y, cada vez que se cierra una ronda, pondrá al día un cuaderno en Markdown que todos los sofistas leen antes de hablar. Hay un cuaderno por escuela, o por sala si no tiene escuela.
+
+- El escribano solo lee lo que entró al hilo, nunca lo descartado.
+- Puedes editarlo a mano, volver a una de las últimas 50 versiones y descargarlo como `AGENTS.md`.
+
+### Órganon: herramientas MCP
+
+Conecta servidores [MCP](https://modelcontextprotocol.io) remotos (URL) o locales (comando) y actívalos sala por sala. Los sofistas los consultan antes de opinar; al hilo solo entra su respuesta.
+
+- Por defecto solo se ofrecen las herramientas que el servidor declara de solo lectura. Si marcas otras, cada sofista puede ejecutarlas por su cuenta, incluso si luego descartas su opinión.
+- La configuración vive en `data/mcp.json`, con el formato `mcpServers` habitual. `${NOMBRE}` lee una variable de `.env`.
+- Un servidor local es un programa que corre en tu máquina con tus permisos: añade solo los que conozcas.
+- Los servidores que exigen iniciar sesión con OAuth aún no están soportados; sí los que aceptan una cabecera `Authorization`.
 
 ## Costos
 
 - Listar modelos (`GET /api/v1/models`) es gratis.
 - Generar respuestas (chat completions) consume créditos según el modelo.
+- El escribano hace una consulta por ronda cerrada.
+- Las imágenes se reenvían en cada turno a cada sofista, y cada consulta a una herramienta añade otra llamada al modelo.
 
 ## Datos
 
-- SQLite en `data/sophistai.sqlite` (gitignored).
+- SQLite en `data/sophistai.sqlite` (gitignored), imágenes incluidas.
+- Servidores MCP en `data/mcp.json` (gitignored, permisos `0600`).
 - Puerto por defecto: `3847` (`PORT` en `.env`).
 
 ## Debug
@@ -58,7 +85,7 @@ Con debug activo, los JSONL pueden contener el texto completo de la conversació
 | ----------- | ------------------------ |
 | `npm start` | Servidor Express (sin live reload) |
 | `npm run dev` | Servidor con `--watch` en `server/` y live reload de HTML/CSS/JS en `public/` |
-| `npm test` | Tests de la máquina de estado SQLite y de `.env` |
+| `npm test` | Tests de la máquina de estado SQLite, las salas, el escribano, MCP y `.env` |
 
 ## Licencia
 

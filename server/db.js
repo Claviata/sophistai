@@ -86,6 +86,41 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    instructions TEXT NOT NULL DEFAULT '',
+    scribe_model_id TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS memory_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('scribe', 'user')),
+    model_id TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK ((project_id IS NULL) <> (conversation_id IS NULL))
+  );
+
+  CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_revisions(project_id);
+  CREATE INDEX IF NOT EXISTS idx_memory_conversation ON memory_revisions(conversation_id);
+  CREATE INDEX IF NOT EXISTS idx_attachments_conversation ON attachments(conversation_id);
+  CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
   CREATE INDEX IF NOT EXISTS idx_mentors_conversation ON mentors(conversation_id);
   CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
   CREATE INDEX IF NOT EXISTS idx_candidates_conversation ON candidates(conversation_id);
@@ -94,12 +129,20 @@ db.exec(`
 
 ensureColumn('messages', 'speaker_name', 'TEXT');
 ensureColumn('mentors', 'reasoning_effort', 'TEXT');
+ensureColumn(
+  'conversations',
+  'project_id',
+  'INTEGER REFERENCES projects(id) ON DELETE SET NULL'
+);
+ensureColumn('conversations', 'scribe_model_id', 'TEXT');
+ensureColumn('conversations', 'scribed_message_id', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'mcp_servers', `TEXT NOT NULL DEFAULT '[]'`);
 
 const MENTOR_COLUMNS = `id, conversation_id, name, model_id, reasoning_effort, sort_order`;
 
 const CANDIDATE_COLUMNS = `
   c.id, c.conversation_id, c.user_message_id, c.mentor_id, c.message_id,
-  c.content, c.status, c.created_at,
+  c.content, c.status, c.created_at, c.tool_trace,
   COALESCE(c.mentor_name, mentors.name, 'Sofista') AS mentor_name,
   COALESCE(c.model_id, mentors.model_id) AS model_id
 `;
@@ -110,6 +153,19 @@ const CANDIDATE_FROM = `
 `;
 
 const CANDIDATE_SELECT = `SELECT ${CANDIDATE_COLUMNS} ${CANDIDATE_FROM}`;
+
+function parseList(json) {
+  try {
+    const value = JSON.parse(json || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function hydrateCandidate(row) {
+  return row && { ...row, tool_trace: parseList(row.tool_trace) };
+}
 
 function candidatesNeedRebuild() {
   const row = db
@@ -201,6 +257,8 @@ function migrateCandidatesSchema() {
 }
 
 migrateCandidatesSchema();
+// After the rebuild above, which recreates the table without this column.
+ensureColumn('candidates', 'tool_trace', 'TEXT');
 
 export function sweepOrphanUserMessages() {
   db.prepare(
@@ -212,6 +270,9 @@ export function sweepOrphanUserMessages() {
 
 sweepOrphanUserMessages();
 
+// Uploads that never made it into a message.
+db.prepare(`DELETE FROM attachments WHERE message_id IS NULL`).run();
+
 export function touchConversation(id) {
   db.prepare(
     `UPDATE conversations SET updated_at = datetime('now') WHERE id = ?`
@@ -219,31 +280,54 @@ export function touchConversation(id) {
 }
 
 export function getConversation(id) {
-  return db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id);
+  const row = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id);
+  return row && { ...row, mcp_servers: parseList(row.mcp_servers) };
 }
 
 export function listConversations() {
   return db
     .prepare(
-      `SELECT id, title, language, created_at, updated_at
+      `SELECT id, title, language, project_id, created_at, updated_at
        FROM conversations
        ORDER BY updated_at DESC`
     )
     .all();
 }
 
-export function createConversation({ title = 'Nueva sala', language = 'es' } = {}) {
+function badRequest(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+function normalizeProjectId(value) {
+  if (value == null || value === '') return null;
+  const project = getProject(Number(value));
+  if (!project) throw badRequest('Esa escuela no existe');
+  return project.id;
+}
+
+function normalizeModelId(value) {
+  return String(value ?? '').trim() || null;
+}
+
+export function createConversation({
+  title = 'Nueva sala',
+  language = 'es',
+  project_id = null,
+} = {}) {
   const lang = language === 'en' ? 'en' : 'es';
   const nextTitle = String(title ?? '').trim() || 'Nueva sala';
   const result = db
-    .prepare(`INSERT INTO conversations (title, language) VALUES (?, ?)`)
-    .run(nextTitle, lang);
+    .prepare(
+      `INSERT INTO conversations (title, language, project_id) VALUES (?, ?, ?)`
+    )
+    .run(nextTitle, lang, normalizeProjectId(project_id));
   return getConversation(result.lastInsertRowid);
 }
 
-export function updateConversation(id, { title, language } = {}) {
+export function updateConversation(id, patch = {}) {
   const current = getConversation(id);
   if (!current) return null;
+  const { title, language } = patch;
   const nextTitle =
     title !== undefined ? String(title).trim() || current.title : current.title;
   const nextLang =
@@ -252,12 +336,211 @@ export function updateConversation(id, { title, language } = {}) {
         ? 'en'
         : 'es'
       : current.language;
+  const nextProject =
+    patch.project_id !== undefined
+      ? normalizeProjectId(patch.project_id)
+      : current.project_id;
+  const nextScribe =
+    patch.scribe_model_id !== undefined
+      ? normalizeModelId(patch.scribe_model_id)
+      : current.scribe_model_id;
+  let nextServers = current.mcp_servers;
+  if (patch.mcp_servers !== undefined) {
+    if (
+      !Array.isArray(patch.mcp_servers) ||
+      patch.mcp_servers.some((name) => typeof name !== 'string')
+    ) {
+      throw badRequest('mcp_servers debe ser una lista de nombres');
+    }
+    nextServers = [...new Set(patch.mcp_servers)];
+  }
+  // Another notebook now applies, so its scribe has to read this room again.
+  const nextScribed =
+    nextProject === current.project_id ? current.scribed_message_id : 0;
   db.prepare(
     `UPDATE conversations
-     SET title = ?, language = ?, updated_at = datetime('now')
+     SET title = ?, language = ?, project_id = ?, scribe_model_id = ?,
+         mcp_servers = ?, scribed_message_id = ?, updated_at = datetime('now')
      WHERE id = ?`
-  ).run(nextTitle, nextLang, id);
+  ).run(
+    nextTitle,
+    nextLang,
+    nextProject,
+    nextScribe,
+    JSON.stringify(nextServers),
+    nextScribed,
+    id
+  );
   return getConversation(id);
+}
+
+export function getProject(id) {
+  return db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id);
+}
+
+export function listProjects() {
+  return db.prepare(`SELECT * FROM projects ORDER BY name COLLATE NOCASE`).all();
+}
+
+function normalizeProjectName(value) {
+  const name = String(value ?? '').trim();
+  if (!name) throw badRequest('El nombre es obligatorio');
+  return name;
+}
+
+export function createProject({ name, instructions = '' } = {}) {
+  const result = db
+    .prepare(`INSERT INTO projects (name, instructions) VALUES (?, ?)`)
+    .run(normalizeProjectName(name), String(instructions ?? '').trim());
+  return getProject(result.lastInsertRowid);
+}
+
+export function updateProject(id, patch = {}) {
+  const current = getProject(id);
+  if (!current) return null;
+  db.prepare(
+    `UPDATE projects
+     SET name = ?, instructions = ?, scribe_model_id = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    patch.name !== undefined ? normalizeProjectName(patch.name) : current.name,
+    patch.instructions !== undefined
+      ? String(patch.instructions ?? '').trim()
+      : current.instructions,
+    patch.scribe_model_id !== undefined
+      ? normalizeModelId(patch.scribe_model_id)
+      : current.scribe_model_id,
+    id
+  );
+  return getProject(id);
+}
+
+/** Rooms survive without a project; the shared notebook goes with it. */
+export const deleteProject = db.transaction((id) => {
+  db.prepare(
+    `UPDATE conversations SET project_id = NULL, scribed_message_id = 0
+     WHERE project_id = ?`
+  ).run(id);
+  return db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+});
+
+/**
+ * Whose notebook a room writes to: its project's when it has one, else its own.
+ */
+export function memoryScope(conversation) {
+  if (conversation.project_id) {
+    const project = getProject(conversation.project_id);
+    return {
+      kind: 'project',
+      column: 'project_id',
+      id: project.id,
+      scribeModelId: project.scribe_model_id,
+    };
+  }
+  return {
+    kind: 'conversation',
+    column: 'conversation_id',
+    id: conversation.id,
+    scribeModelId: conversation.scribe_model_id,
+  };
+}
+
+const MEMORY_REVISIONS_KEPT = 50;
+
+export function getMemory(scope) {
+  return (
+    db
+      .prepare(
+        `SELECT id, content, author, model_id, created_at
+         FROM memory_revisions WHERE ${scope.column} = ?
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(scope.id) || null
+  );
+}
+
+export function listMemoryRevisions(scope) {
+  return db
+    .prepare(
+      `SELECT id, content, author, model_id, created_at
+       FROM memory_revisions WHERE ${scope.column} = ?
+       ORDER BY id DESC`
+    )
+    .all(scope.id);
+}
+
+/**
+ * Append a revision. Returns null when baseRevisionId is no longer the latest,
+ * so neither the scribe nor the user overwrites the other unseen.
+ */
+export const saveMemory = db.transaction(
+  (scope, { content, author, modelId = null, baseRevisionId = null }) => {
+    const latest = getMemory(scope);
+    if ((latest?.id ?? null) !== (baseRevisionId ?? null)) return null;
+    if ((latest?.content ?? '') === content) {
+      return latest || { id: null, content: '' };
+    }
+    db.prepare(
+      `INSERT INTO memory_revisions (${scope.column}, content, author, model_id)
+       VALUES (?, ?, ?, ?)`
+    ).run(scope.id, content, author, modelId);
+    db.prepare(
+      `DELETE FROM memory_revisions
+       WHERE ${scope.column} = ? AND id NOT IN (
+         SELECT id FROM memory_revisions WHERE ${scope.column} = ?
+         ORDER BY id DESC LIMIT ${MEMORY_REVISIONS_KEPT}
+       )`
+    ).run(scope.id, scope.id);
+    return getMemory(scope);
+  }
+);
+
+/**
+ * Messages the scribe has not read yet, leaving out any round the user can
+ * still change: what is not chosen must never reach the notebook.
+ * includeChosen also takes a last round whose opinions were all chosen.
+ */
+export function getUnscribedMessages(conversation, { includeChosen = false } = {}) {
+  const messages = getMessages(conversation.id);
+  const lastUser = messages.findLast((m) => m.role === 'user');
+  let limit = Infinity;
+  if (lastUser) {
+    const statuses = db
+      .prepare(`SELECT status FROM candidates WHERE user_message_id = ?`)
+      .all(lastUser.id)
+      .map((row) => row.status);
+    const closed =
+      statuses.includes('dismissed') ||
+      (includeChosen &&
+        statuses.length > 0 &&
+        statuses.every((status) => status === 'selected'));
+    if (!closed) limit = lastUser.id;
+  }
+  return messages.filter(
+    (m) => m.id > conversation.scribed_message_id && m.id < limit
+  );
+}
+
+export function markScribed(conversationId, messageId) {
+  db.prepare(
+    `UPDATE conversations SET scribed_message_id = ? WHERE id = ?`
+  ).run(messageId, conversationId);
+}
+
+export function insertAttachment(conversationId, { name, mime, data }) {
+  const result = db
+    .prepare(
+      `INSERT INTO attachments (conversation_id, name, mime, size, data)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(conversationId, name, mime, data.length, data);
+  return { id: Number(result.lastInsertRowid), name, mime, size: data.length };
+}
+
+export function getAttachment(id, conversationId) {
+  return db
+    .prepare(`SELECT * FROM attachments WHERE id = ? AND conversation_id = ?`)
+    .get(id, conversationId);
 }
 
 export function deleteConversation(id) {
@@ -453,6 +736,16 @@ export function deleteMessage(messageId, conversationId) {
 }
 
 export function getMessages(conversationId) {
+  const byMessage = Map.groupBy(
+    db
+      .prepare(
+        `SELECT id, message_id, name, mime, size FROM attachments
+         WHERE conversation_id = ? AND message_id IS NOT NULL
+         ORDER BY id ASC`
+      )
+      .all(conversationId),
+    (attachment) => attachment.message_id
+  );
   return db
     .prepare(
       `SELECT m.id, m.conversation_id, m.role, m.mentor_id, m.content, m.created_at,
@@ -462,24 +755,31 @@ export function getMessages(conversationId) {
        WHERE m.conversation_id = ?
        ORDER BY m.id ASC`
     )
-    .all(conversationId);
+    .all(conversationId)
+    .map((m) => ({ ...m, attachments: byMessage.get(m.id) || [] }));
 }
 
-export function insertUserMessage(conversationId, content) {
-  const result = db
-    .prepare(
-      `INSERT INTO messages (conversation_id, role, content)
-       VALUES (?, 'user', ?)`
-    )
-    .run(conversationId, content);
-  touchConversation(conversationId);
-  return db
-    .prepare(
-      `SELECT id, conversation_id, role, mentor_id, content, created_at
-       FROM messages WHERE id = ?`
-    )
-    .get(result.lastInsertRowid);
-}
+export const insertUserMessage = db.transaction(
+  (conversationId, content, attachmentIds = []) => {
+    const { lastInsertRowid } = db
+      .prepare(
+        `INSERT INTO messages (conversation_id, role, content)
+         VALUES (?, 'user', ?)`
+      )
+      .run(conversationId, content);
+    const attach = db.prepare(
+      `UPDATE attachments SET message_id = ?
+       WHERE id = ? AND conversation_id = ? AND message_id IS NULL`
+    );
+    for (const id of attachmentIds) {
+      if (attach.run(lastInsertRowid, id, conversationId).changes !== 1) {
+        throw badRequest('Una de las imágenes ya no está disponible');
+      }
+    }
+    touchConversation(conversationId);
+    return getMessages(conversationId).find((m) => m.id === lastInsertRowid);
+  }
+);
 
 export function insertMentorMessage(conversationId, mentorId, content) {
   const mentor = db
@@ -509,6 +809,7 @@ export function insertCandidate({
   userMessageId,
   mentorId,
   content,
+  toolTrace = [],
 }) {
   const mentor = db
     .prepare(`SELECT name, model_id FROM mentors WHERE id = ?`)
@@ -519,8 +820,8 @@ export function insertCandidate({
   const result = db
     .prepare(
       `INSERT INTO candidates
-         (conversation_id, user_message_id, mentor_id, mentor_name, model_id, content, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending')`
+         (conversation_id, user_message_id, mentor_id, mentor_name, model_id, content, tool_trace, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`
     )
     .run(
       conversationId,
@@ -528,7 +829,8 @@ export function insertCandidate({
       mentorId,
       mentor.name || 'Sofista',
       mentor.model_id,
-      content
+      content,
+      toolTrace.length ? JSON.stringify(toolTrace) : null
     );
   return getCandidate(result.lastInsertRowid);
 }
@@ -543,7 +845,8 @@ export function getPendingCandidates(conversationId, userMessageId = null) {
            AND c.status = 'pending'
          ORDER BY c.id ASC`
       )
-      .all(conversationId, userMessageId);
+      .all(conversationId, userMessageId)
+      .map(hydrateCandidate);
   }
   return db
     .prepare(
@@ -551,7 +854,8 @@ export function getPendingCandidates(conversationId, userMessageId = null) {
        WHERE c.conversation_id = ? AND c.status = 'pending'
        ORDER BY c.id ASC`
     )
-    .all(conversationId);
+    .all(conversationId)
+    .map(hydrateCandidate);
 }
 
 /**
@@ -587,7 +891,8 @@ export function getRoundCandidates(conversationId) {
          AND c.status IN ('pending', 'selected')
        ORDER BY c.id ASC`
     )
-    .all(conversationId, latestUser.id);
+    .all(conversationId, latestUser.id)
+    .map(hydrateCandidate);
 }
 
 export function getOpenRoundCandidates(conversationId) {
@@ -600,7 +905,9 @@ export function countOpenRoundChoices(conversationId) {
 }
 
 export function getCandidate(id) {
-  return db.prepare(`${CANDIDATE_SELECT} WHERE c.id = ?`).get(id);
+  return hydrateCandidate(
+    db.prepare(`${CANDIDATE_SELECT} WHERE c.id = ?`).get(id)
+  );
 }
 
 export function selectCandidate(candidateId, conversationId) {
@@ -723,7 +1030,8 @@ export function getDiscardedCandidates(conversationId) {
        ORDER BY c.user_message_id DESC, c.id ASC`
     )
     .all(conversationId)
-    .filter((c) => !openIds.has(c.id));
+    .filter((c) => !openIds.has(c.id))
+    .map(hydrateCandidate);
 }
 
 export default db;

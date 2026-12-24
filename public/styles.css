@@ -599,6 +599,10 @@ code {
   color: var(--fg);
 }
 
+.btn[hidden] {
+  display: none;
+}
+
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -1125,6 +1129,201 @@ dialog#models-dialog[open] {
 .model-row.is-seated {
   cursor: default;
   opacity: 0.72;
+}
+
+.school + .school,
+.school-loose {
+  margin-top: 0.6rem;
+}
+
+.school-head {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  min-height: 2rem;
+}
+
+.school-name {
+  margin: 0;
+  padding: 0 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.school-head .sala-more {
+  height: 2rem;
+}
+
+.composer-box {
+  width: min(100%, var(--content));
+  margin: 0 auto;
+}
+
+.composer-box.is-dropping .composer {
+  border-color: var(--primary);
+}
+
+.composer-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+
+.composer-image {
+  position: relative;
+  width: 4rem;
+  height: 4rem;
+  border: 1px solid var(--line-strong);
+}
+
+.composer-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.composer-image button {
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: 1.5rem;
+  height: 1.5rem;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: var(--bg);
+  color: var(--danger);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.msg-images img {
+  display: block;
+  max-width: min(100%, 20rem);
+  max-height: 16rem;
+  border: 1px solid var(--line-strong);
+}
+
+.tool-trace {
+  margin: 0;
+  padding: 0.35rem 1rem 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.params-check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+  font-weight: 400;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+dialog.is-wide {
+  max-width: min(46rem, calc(100vw - 1.5rem));
+}
+
+.dialog-body textarea {
+  max-height: none;
+  resize: vertical;
+}
+
+#notebook-content {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.dialog-actions {
+  flex-wrap: wrap;
+}
+
+.dialog-aside {
+  margin-right: auto;
+}
+
+a.btn {
+  text-decoration: none;
+}
+
+.organon-list {
+  border: 1px solid var(--line-strong);
+  background: var(--bg-hl);
+}
+
+.organon-server {
+  padding: 0.6rem 0.7rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.organon-server:last-child {
+  border-bottom: 0;
+}
+
+.organon-server summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.organon-tools {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.6rem 0;
+}
+
+.organon-tool {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem;
+  align-items: start;
+  font-weight: 400;
+}
+
+.organon-tool .title {
+  font-weight: 600;
+}
+
+.organon-tool .muted {
+  display: block;
+  font-size: 0.78rem;
+}
+
+.organon-acts {
+  margin-left: 0.4rem;
+  color: var(--brick);
+  font-size: 0.75rem;
+}
+
+.organon-form,
+.organon-kind {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.organon-form h3 {
+  margin: 0.4rem 0 0;
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+
+.organon-kind[hidden] {
+  display: none;
 }
 
 .sidebar-backdrop[hidden] {

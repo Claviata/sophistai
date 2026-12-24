@@ -138,7 +138,7 @@ export function timeoutForEffort(effort) {
 }
 
 export function shouldRetryMentorError(err) {
-  return err?.name !== 'AbortError';
+  return err?.name !== 'AbortError' && !err?.toolsRan;
 }
 
 /**

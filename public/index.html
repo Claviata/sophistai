@@ -38,6 +38,9 @@
             </svg>
             Nueva
           </button>
+          <button type="button" class="btn ghost btn-block" id="btn-new-school">
+            Nueva escuela
+          </button>
           <label class="sidebar-search">
             <span class="sr-only">Buscar</span>
             <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -138,6 +141,144 @@
           <button type="submit" class="btn danger" value="delete">Eliminar</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="school-dialog" aria-labelledby="school-title">
+      <form method="dialog" id="school-form" class="dialog-body">
+        <h2 id="school-title">Escuela</h2>
+        <p class="muted">
+          Como la Academia o el Liceo: un proyecto que reúne varias salas. Todas
+          comparten sus instrucciones y una misma memoria.
+        </p>
+        <label>
+          Nombre
+          <input type="text" name="name" autocomplete="off" required />
+        </label>
+        <label>
+          Instrucciones
+          <textarea
+            name="instructions"
+            rows="6"
+            placeholder="Lo que todo sofista debe saber: de qué va el proyecto, qué buscas, qué evitar."
+          ></textarea>
+        </label>
+        <p class="error" id="school-error" hidden></p>
+        <div class="dialog-actions">
+          <button
+            type="button"
+            class="btn danger dialog-aside"
+            id="school-delete"
+          >
+            Eliminar
+          </button>
+          <button type="button" class="btn ghost" id="school-cancel">
+            Cancelar
+          </button>
+          <button type="submit" class="btn primary" value="save">Guardar</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="notebook-dialog" class="is-wide" aria-labelledby="notebook-title">
+      <form method="dialog" id="notebook-form" class="dialog-body">
+        <h2 id="notebook-title">Hypomnémata</h2>
+        <p class="muted" id="notebook-copy"></p>
+        <label>
+          Versión
+          <select id="notebook-history"></select>
+        </label>
+        <textarea
+          id="notebook-content"
+          rows="16"
+          aria-label="Contenido del cuaderno"
+          placeholder="El cuaderno está en blanco. Escribe tú o deja que lo haga el escribano."
+        ></textarea>
+        <p class="muted" id="notebook-message" role="status"></p>
+        <div class="dialog-actions">
+          <a class="btn ghost dialog-aside" id="notebook-download" download>
+            AGENTS.md
+          </a>
+          <button type="button" class="btn ghost" id="notebook-update">
+            Llamar al escribano
+          </button>
+          <button type="submit" class="btn ghost" value="cancel">Cerrar</button>
+          <button type="submit" class="btn primary" value="save">Guardar</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="organon-dialog" class="is-wide" aria-labelledby="organon-title">
+      <div class="dialog-body">
+        <h2 id="organon-title">Órganon</h2>
+        <p class="muted">
+          Los instrumentos de los sofistas: servidores MCP que pueden consultar
+          antes de opinar. De entrada solo usan las herramientas de lectura.
+          Marca las que hacen cambios con cuidado: cada sofista puede ejecutarlas
+          por su cuenta, incluso si luego descartas su opinión.
+        </p>
+        <p class="error" id="organon-message" role="status" hidden></p>
+        <div id="organon-list" class="organon-list"></div>
+        <form id="organon-form" class="organon-form">
+          <h3>Añadir servidor</h3>
+          <label>
+            Nombre
+            <input type="text" name="name" autocomplete="off" required />
+          </label>
+          <label>
+            Conexión
+            <select name="kind">
+              <option value="http">Remoto (URL)</option>
+              <option value="stdio">Local (comando)</option>
+            </select>
+          </label>
+          <div class="organon-kind" data-kind="http">
+            <label>
+              URL
+              <input
+                type="text"
+                name="url"
+                inputmode="url"
+                autocomplete="off"
+                placeholder="https://…/mcp"
+              />
+            </label>
+            <label>
+              Cabecera Authorization (opcional)
+              <input
+                type="password"
+                name="authorization"
+                autocomplete="off"
+                placeholder="Bearer …"
+              />
+            </label>
+          </div>
+          <div class="organon-kind" data-kind="stdio" hidden>
+            <label>
+              Comando
+              <input
+                type="text"
+                name="commandLine"
+                autocomplete="off"
+                placeholder="npx -y @modelcontextprotocol/server-filesystem /ruta"
+              />
+            </label>
+            <label>
+              Variables de entorno (opcional)
+              <textarea name="env" rows="2" placeholder="NOMBRE=valor"></textarea>
+            </label>
+          </div>
+          <p class="muted">
+            Se guarda en <code>data/mcp.json</code>, fuera de git. Escribe
+            <code>${NOMBRE}</code> para leer un secreto de <code>.env</code>.
+          </p>
+          <div class="dialog-actions">
+            <button type="button" class="btn ghost" id="organon-close">
+              Cerrar
+            </button>
+            <button type="submit" class="btn primary">Añadir</button>
+          </div>
+        </form>
+      </div>
     </dialog>
 
     <script type="module" src="/app.js"></script>

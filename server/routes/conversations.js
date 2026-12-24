@@ -58,8 +58,8 @@ router.get(
 router.post(
   '/',
   handle((req, res) => {
-    const { title, language } = req.body || {};
-    const conversation = createConversation({ title, language });
+    const { title, language, project_id } = req.body || {};
+    const conversation = createConversation({ title, language, project_id });
     conversationLog(conversation.id, 'conversation.created', {
       title: conversation.title,
       language: conversation.language,

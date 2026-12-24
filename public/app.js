@@ -1,6 +1,10 @@
 import { marked } from '/vendor/marked/marked.esm.js';
 import DOMPurify from '/vendor/dompurify/purify.es.mjs';
 import { chooseReasoningEffort } from '/reasoning.js';
+import { IMAGE_TYPES, MAX_IMAGES, imagesFrom, uploadImage } from '/images.js';
+import { pickNames } from '/names.js';
+import { setupNotebook } from '/notebook.js';
+import { setupOrganon } from '/organon.js';
 
 const appEl = document.getElementById('app');
 const main = document.getElementById('main');
@@ -26,6 +30,11 @@ const modelsConfirm = document.getElementById('models-confirm');
 const deleteDialog = document.getElementById('delete-dialog');
 const deleteForm = document.getElementById('delete-form');
 const deleteCopy = document.getElementById('delete-copy');
+const btnNewSchool = document.getElementById('btn-new-school');
+const schoolDialog = document.getElementById('school-dialog');
+const schoolForm = document.getElementById('school-form');
+const schoolError = document.getElementById('school-error');
+const schoolDelete = document.getElementById('school-delete');
 
 const LANG_KEY = 'sophistai.language';
 const MAX_MENTORS = 8;
@@ -52,6 +61,8 @@ const ICON_EQ = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path 
 const ICON_TRASH = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4h9M6 4V3h4v1M5 4.5l.4 8.5h5.2L11 4.5M6.5 6.5v5M9.5 6.5v5"/></svg>`;
 const ICON_PLUS = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>`;
 
+const ICON_IMAGE = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM2 11l3.5-3.5L8 10l2-2 4 4M10.5 5.5h.01"/></svg>`;
+
 let modelsModalMode = 'replace';
 
 const state = {
@@ -77,7 +88,14 @@ const state = {
   sidebarCollapsed: window.matchMedia('(max-width: 768px)').matches,
   paramsCollapsed: window.matchMedia('(max-width: 768px)').matches,
   composerDraft: '',
-  deleteId: null,
+  /** Images waiting to be sent: [{ file, url }], url being the local preview. */
+  composerImages: [],
+  deleteTarget: null,
+  projects: [],
+  editingProjectId: null,
+  notebook: null,
+  mcpServers: [],
+  mcpError: '',
 };
 
 async function api(path, options = {}) {
@@ -253,6 +271,22 @@ function toggleSidebar() {
   else closeSidebar();
 }
 
+const notebook = setupNotebook({
+  state,
+  api,
+  formatDate,
+  paintStatus: paintScribeStatus,
+});
+const organon = setupOrganon({
+  state,
+  api,
+  escapeHtml,
+  onChange: () => {
+    snapshotComposer();
+    render();
+  },
+});
+
 function closeSidebarIfNarrow() {
   if (isNarrow()) closeSidebar();
 }
@@ -294,8 +328,16 @@ async function loadConversations() {
   state.conversations = data.conversations || [];
 }
 
+async function loadProjects() {
+  state.projects = (await api('/api/projects')).projects;
+}
+
 async function loadRoom(id, { keepDraft = false } = {}) {
-  const data = await api(`/api/conversations/${id}`);
+  const [data, notebookData] = await Promise.all([
+    api(`/api/conversations/${id}`),
+    api(`/api/conversations/${id}/memory`),
+  ]);
+  state.notebook = notebookData;
   state.conversation = data.conversation;
   state.mentors = data.mentors || [];
   state.messages = data.messages || [];
@@ -305,18 +347,23 @@ async function loadRoom(id, { keepDraft = false } = {}) {
   state.discardedCandidates = data.discardedCandidates || [];
   state.view = 'room';
   state.roomTab = 'conversation';
-  if (!keepDraft) state.composerDraft = '';
+  if (!keepDraft) {
+    state.composerDraft = '';
+    clearComposerImages();
+  }
   const firstOpen = state.roundCandidates.find(isPending);
   state.draftTabId = (firstOpen || state.roundCandidates[0] || {}).id ?? null;
   setRoomHash(id);
+  if (notebookData.scribe.running) notebook.refresh();
 }
 
-async function createRoom() {
+async function createRoom(projectId = null) {
   const data = await api('/api/conversations', {
     method: 'POST',
     body: JSON.stringify({
       title: 'Nueva sala',
       language: preferredLanguage(),
+      project_id: projectId,
     }),
   });
   await loadConversations();
@@ -357,20 +404,70 @@ keyForm.addEventListener('submit', async (event) => {
 
 btnSettings.addEventListener('click', () => openKeyDialog());
 
-btnNew.addEventListener('click', async () => {
+async function startRoom(projectId = null) {
   if (!state.apiKeyConfigured) {
     openKeyDialog({ required: true });
     return;
   }
   try {
     state.error = '';
-    await createRoom();
+    await createRoom(projectId);
     closeSidebarIfNarrow();
     render();
   } catch (err) {
     state.error = err.message;
     render();
   }
+}
+
+btnNew.addEventListener('click', () => startRoom());
+
+function openSchoolDialog(project = null) {
+  state.editingProjectId = project?.id ?? null;
+  document.getElementById('school-title').textContent = project
+    ? 'Escuela'
+    : 'Nueva escuela';
+  schoolForm.elements.name.value = project?.name || '';
+  schoolForm.elements.instructions.value = project?.instructions || '';
+  schoolDelete.hidden = !project;
+  schoolError.hidden = true;
+  schoolDialog.showModal();
+}
+
+btnNewSchool.addEventListener('click', () => openSchoolDialog());
+
+document
+  .getElementById('school-cancel')
+  .addEventListener('click', () => schoolDialog.close());
+
+schoolForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const id = state.editingProjectId;
+  try {
+    await api(id ? `/api/projects/${id}` : '/api/projects', {
+      method: id ? 'PATCH' : 'POST',
+      body: JSON.stringify({
+        name: schoolForm.elements.name.value,
+        instructions: schoolForm.elements.instructions.value,
+      }),
+    });
+    schoolDialog.close();
+    await loadProjects();
+    snapshotComposer();
+    render();
+  } catch (err) {
+    schoolError.textContent = err.message;
+    schoolError.hidden = false;
+  }
+});
+
+schoolDelete.addEventListener('click', () => {
+  const project = state.projects.find((p) => p.id === state.editingProjectId);
+  schoolDialog.close();
+  askDelete(
+    { kind: 'project', id: project.id },
+    `Se eliminará la escuela «${project.name}» con sus instrucciones y su cuaderno. Sus salas se conservan.`
+  );
 });
 
 sidebarSearch.addEventListener('input', () => {
@@ -415,9 +512,16 @@ modelsConfirm.addEventListener('click', async () => {
 
   const existingByModel = new Map(state.mentors.map((m) => [m.model_id, m]));
 
-  const mentors = (modelsModalMode === 'invite' ? invitees : selected).map(
-    (m, index) => mentorPayload(m, index, existingByModel.get(m.id))
-  );
+  const joining = modelsModalMode === 'invite' ? invitees : selected;
+  const staying = state.mentors.filter((m) => state.selectedModelIds.has(m.model_id));
+  const names = pickNames(joining.length, [
+    ...staying.map((m) => m.name),
+    ...state.messages.map((msg) => msg.mentor_name).filter(Boolean),
+  ]);
+  const mentors = joining.map((m, index) => {
+    const previous = existingByModel.get(m.id);
+    return mentorPayload(m, index, previous, previous?.name || names.shift());
+  });
 
   try {
     modelsStatus.textContent = 'Guardando…';
@@ -446,7 +550,11 @@ modelsConfirm.addEventListener('click', async () => {
     }
     await loadRoom(state.conversation.id, { keepDraft: true });
     const pendingSend = state.composerDraft.trim();
-    if (pendingSend && state.conversation && state.mentors.length > 0) {
+    if (
+      (pendingSend || state.composerImages.length) &&
+      state.conversation &&
+      state.mentors.length > 0
+    ) {
       await sendTurn(pendingSend);
     } else {
       render();
@@ -459,15 +567,25 @@ modelsConfirm.addEventListener('click', async () => {
 deleteForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const value = event.submitter?.value;
-  if (value !== 'delete' || !state.deleteId) {
-    state.deleteId = null;
+  const target = state.deleteTarget;
+  state.deleteTarget = null;
+  if (value !== 'delete' || !target) {
     deleteDialog.close();
     return;
   }
-  const id = state.deleteId;
+  const { kind, id } = target;
   try {
-    await api(`/api/conversations/${id}`, { method: 'DELETE' });
-    if (state.conversation?.id === id) {
+    snapshotComposer();
+    await api(
+      kind === 'project' ? `/api/projects/${id}` : `/api/conversations/${id}`,
+      { method: 'DELETE' }
+    );
+    if (kind === 'project') {
+      await loadProjects();
+      if (state.conversation?.project_id === id) {
+        await loadRoom(state.conversation.id, { keepDraft: true });
+      }
+    } else if (state.conversation?.id === id) {
       state.view = 'list';
       state.conversation = null;
       state.mentors = [];
@@ -477,7 +595,6 @@ deleteForm.addEventListener('submit', async (event) => {
       state.discardedCandidates = [];
       clearRoomHash();
     }
-    state.deleteId = null;
     deleteDialog.close();
     await loadConversations();
     render();
@@ -487,6 +604,17 @@ deleteForm.addEventListener('submit', async (event) => {
     render();
   }
 });
+
+/** What this model cannot do, among what the room may ask of it. */
+function modelLimits(model) {
+  if (!model) return '';
+  return [
+    model.vision ? '' : 'no ve imágenes',
+    model.tools ? '' : 'no usa herramientas',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
 
 function selectedModelCaption(mentor) {
   const id = String(mentor.model_id || '');
@@ -519,7 +647,7 @@ function effortLabel(effort) {
   return EFFORT_LABELS[effort] || effort;
 }
 
-function mentorPayload(model, index, previous) {
+function mentorPayload(model, index, previous, name) {
   const choices = effortChoices(model);
   const reasoning_effort = choices
     ? chooseReasoningEffort(
@@ -530,7 +658,7 @@ function mentorPayload(model, index, previous) {
     : null;
   return {
     model_id: model.id,
-    name: previous?.name || defaultMentorName(model, index),
+    name,
     sort_order: index,
     reasoning_effort,
   };
@@ -647,14 +775,6 @@ function effortControlHtml(mentor, busy) {
   </label>`;
 }
 
-function defaultMentorName(model, index) {
-  const base = (model.name || model.id || `Sofista ${index + 1}`)
-    .split(':')[0]
-    .split('/')
-    .pop();
-  return base || `Sofista ${index + 1}`;
-}
-
 function formatPricing(pricing) {
   if (!pricing) return '';
   const prompt = pricing.prompt;
@@ -694,7 +814,9 @@ function renderModelsList() {
       const atCap = state.selectedModelIds.size >= MAX_MENTORS;
       const disabled =
         locked || (!state.selectedModelIds.has(m.id) && atCap) ? 'disabled' : '';
-      const pricing = formatPricing(m.pricing);
+      const pricing = [formatPricing(m.pricing), modelLimits(m)]
+        .filter(Boolean)
+        .join(' · ');
       return `
         <label class="model-row${locked ? ' is-seated' : ''}">
           <input type="checkbox" data-model-id="${escapeHtml(m.id)}" ${checked} ${disabled} />
@@ -786,9 +908,9 @@ async function openModelsModal({ invite = false } = {}) {
   }
 }
 
-function askDelete(conversation) {
-  state.deleteId = conversation.id;
-  deleteCopy.textContent = `Se eliminará «${conversation.title}».`;
+function askDelete(target, copy) {
+  state.deleteTarget = target;
+  deleteCopy.textContent = copy;
   deleteDialog.showModal();
 }
 
@@ -816,14 +938,11 @@ async function saveMentorName(mentorId, name) {
   if (idx >= 0) state.mentors[idx] = data.mentor;
 }
 
-async function saveRoomMeta({ title, language }) {
+async function saveRoomMeta(patch) {
   const c = state.conversation;
   const data = await api(`/api/conversations/${c.id}`, {
     method: 'PATCH',
-    body: JSON.stringify({
-      title: title ?? c.title,
-      language: language ?? c.language,
-    }),
+    body: JSON.stringify(patch),
   });
   state.conversation = data.conversation;
   rememberLanguage(data.conversation.language);
@@ -834,15 +953,70 @@ function composerDisabled() {
   return hasPendingChoices() || state.loading;
 }
 
+function clearComposerImages() {
+  for (const { url } of state.composerImages) URL.revokeObjectURL(url);
+  state.composerImages = [];
+}
+
+function addComposerImages(files) {
+  if (files.length === 0 || composerDisabled()) return;
+  const room = MAX_IMAGES - state.composerImages.length;
+  state.composerImages.push(
+    ...files
+      .slice(0, room)
+      .map((file) => ({ file, url: URL.createObjectURL(file) }))
+  );
+  state.error =
+    files.length > room ? `Máximo ${MAX_IMAGES} imágenes por mensaje.` : '';
+  rerenderComposer();
+}
+
+function rerenderComposer() {
+  snapshotComposer();
+  render();
+  document.querySelector('#compose-form textarea')?.focus();
+}
+
+function composerImagesHtml() {
+  if (state.composerImages.length === 0) return '';
+  const blind = state.mentors
+    .filter((m) => modelForMentor(m)?.vision === false)
+    .map((m) => m.name);
+  return `
+    ${
+      blind.length
+        ? `<p class="status-line warn">No verán las imágenes: ${escapeHtml(blind.join(', '))}.</p>`
+        : ''
+    }
+    <div class="composer-images">
+      ${state.composerImages
+        .map(
+          ({ file, url }, index) => `
+        <div class="composer-image">
+          <img src="${url}" alt="${escapeHtml(file.name)}" />
+          <button type="button" data-remove-image="${index}" aria-label="Quitar ${escapeHtml(file.name)}">×</button>
+        </div>`
+        )
+        .join('')}
+    </div>`;
+}
+
 function composerHtml() {
   const disabled = composerDisabled() ? 'disabled' : '';
   return `
+    <div class="composer-box" id="composer-box">
+    ${composerImagesHtml()}
     <form id="compose-form" class="composer">
+      <input type="file" id="image-input" accept="${IMAGE_TYPES.join(',')}" multiple hidden />
+      <button type="button" class="btn ghost icon-only" id="btn-image" aria-label="Adjuntar imágenes" ${disabled}>
+        ${ICON_IMAGE}
+      </button>
       <textarea name="content" rows="1" placeholder="Escribe…" ${disabled}></textarea>
       <button type="submit" class="btn primary icon-only" aria-label="Enviar" ${disabled}>
         ${ICON_SEND}
       </button>
     </form>
+    </div>
   `;
 }
 
@@ -862,33 +1036,79 @@ function bindComposer() {
     }
   });
   form.addEventListener('submit', onComposeSubmit);
+  bindComposerImages(area);
+}
+
+function bindComposerImages(area) {
+  const box = document.getElementById('composer-box');
+  const input = document.getElementById('image-input');
+  document
+    .getElementById('btn-image')
+    .addEventListener('click', () => input.click());
+  input.addEventListener('change', () => addComposerImages(imagesFrom(input)));
+  area.addEventListener('paste', (event) => {
+    const files = imagesFrom(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    addComposerImages(files);
+  });
+  box.addEventListener('dragover', (event) => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    box.classList.add('is-dropping');
+  });
+  box.addEventListener('dragleave', () => box.classList.remove('is-dropping'));
+  box.addEventListener('drop', (event) => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    box.classList.remove('is-dropping');
+    addComposerImages(imagesFrom(event.dataTransfer));
+  });
+  box.querySelectorAll('[data-remove-image]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [removed] = state.composerImages.splice(
+        Number(btn.getAttribute('data-remove-image')),
+        1
+      );
+      URL.revokeObjectURL(removed.url);
+      rerenderComposer();
+    });
+  });
 }
 
 async function sendTurn(content) {
+  const conversationId = state.conversation.id;
+  const images = state.composerImages;
   state.error = '';
   state.loading = true;
   state.composerDraft = '';
+  state.composerImages = [];
   render();
   try {
-    const data = await api(`/api/conversations/${state.conversation.id}/turns`, {
+    const attachment_ids = await Promise.all(
+      images.map(({ file }) => uploadImage(api, conversationId, file))
+    );
+    const data = await api(`/api/conversations/${conversationId}/turns`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, attachment_ids }),
     });
+    for (const { url } of images) URL.revokeObjectURL(url);
     state.messages = [...state.messages, data.userMessage];
     state.roundCandidates = data.roundCandidates || data.candidates || [];
     state.pendingCandidates =
       data.pendingCandidates || state.roundCandidates.filter(isPending);
     const firstOpen = state.roundCandidates.find(isPending);
     state.draftTabId = (firstOpen || state.roundCandidates[0] || {}).id ?? null;
-    if (data.errors?.length) {
-      state.error = data.errors
-        .map((x) => `${x.mentor_name}: ${x.error}`)
-        .join(' · ');
-    }
+    state.error = [
+      ...(data.errors || []).map((x) => `${x.mentor_name}: ${x.error}`),
+      ...(data.toolErrors || []).map((x) => `Órganon, ${x.server}: ${x.error}`),
+    ].join(' · ');
     await loadConversations();
+    notebook.refresh();
   } catch (err) {
     state.error = err.message;
     state.composerDraft = content;
+    state.composerImages = images;
     if (err.data?.pendingCandidates) {
       state.pendingCandidates = err.data.pendingCandidates;
     }
@@ -911,7 +1131,7 @@ async function onComposeSubmit(event) {
   event.preventDefault();
   const form = event.target;
   const content = form.content.value.trim();
-  if (!content) return;
+  if (!content && state.composerImages.length === 0) return;
 
   if (!state.apiKeyConfigured) {
     openKeyDialog({ required: true });
@@ -940,23 +1160,9 @@ async function onComposeSubmit(event) {
   await sendTurn(content);
 }
 
-function renderSidebar() {
-  const q = state.sidebarQuery.trim().toLowerCase();
-  const items = !q
-    ? state.conversations
-    : state.conversations.filter((c) =>
-        String(c.title).toLowerCase().includes(q)
-      );
+function salaListHtml(items) {
   const activeId = state.conversation?.id;
-
-  if (items.length === 0) {
-    salaNav.innerHTML = `<div class="nav-empty">${
-      state.conversations.length === 0 ? 'Sin salas' : 'Sin coincidencias'
-    }</div>`;
-    return;
-  }
-
-  salaNav.innerHTML = `<ul class="sala-list">
+  return `<ul class="sala-list">
     ${items
       .map(
         (c) => `
@@ -976,6 +1182,63 @@ function renderSidebar() {
       )
       .join('')}
   </ul>`;
+}
+
+function schoolHtml(project, items) {
+  const name = escapeHtml(project.name);
+  return `<section class="school">
+    <div class="school-head">
+      <h2 class="school-name">${name}</h2>
+      <button type="button" class="sala-more" data-new-in="${project.id}" aria-label="Nueva sala en ${name}" ${
+        state.loading ? 'disabled' : ''
+      }>${ICON_PLUS}</button>
+      <button type="button" class="sala-more" data-edit-school="${project.id}" aria-label="Editar la escuela ${name}">${ICON_MORE}</button>
+    </div>
+    ${salaListHtml(items)}
+  </section>`;
+}
+
+function renderSidebar() {
+  const q = state.sidebarQuery.trim().toLowerCase();
+  const items = !q
+    ? state.conversations
+    : state.conversations.filter((c) =>
+        String(c.title).toLowerCase().includes(q)
+      );
+  const roomsOf = (projectId) =>
+    items.filter((c) => (c.project_id ?? null) === projectId);
+  // While searching, a school with no matching room is noise.
+  const schools = state.projects.filter((p) => !q || roomsOf(p.id).length > 0);
+  const loose = roomsOf(null);
+
+  if (items.length === 0 && schools.length === 0) {
+    salaNav.innerHTML = `<div class="nav-empty">${
+      state.conversations.length === 0 ? 'Sin salas' : 'Sin coincidencias'
+    }</div>`;
+    return;
+  }
+
+  salaNav.innerHTML =
+    schools.map((p) => schoolHtml(p, roomsOf(p.id))).join('') +
+    (loose.length
+      ? `<div class="${schools.length ? 'school-loose' : ''}">
+          ${schools.length ? '<h2 class="school-name">Sin escuela</h2>' : ''}
+          ${salaListHtml(loose)}
+        </div>`
+      : '');
+
+  salaNav.querySelectorAll('[data-new-in]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      startRoom(Number(btn.getAttribute('data-new-in')))
+    );
+  });
+
+  salaNav.querySelectorAll('[data-edit-school]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = Number(btn.getAttribute('data-edit-school'));
+      openSchoolDialog(state.projects.find((p) => p.id === id));
+    });
+  });
 
   salaNav.querySelectorAll('[data-open]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -996,7 +1259,9 @@ function renderSidebar() {
       event.stopPropagation();
       const id = Number(btn.getAttribute('data-delete'));
       const conv = state.conversations.find((c) => c.id === id);
-      if (conv) askDelete(conv);
+      if (conv) {
+        askDelete({ kind: 'room', id }, `Se eliminará «${conv.title}».`);
+      }
     });
   });
 }
@@ -1026,6 +1291,60 @@ function bindParams() {
       state.error = err.message;
       render();
     }
+  });
+
+  const apply = async (change) => {
+    snapshotComposer();
+    try {
+      state.error = '';
+      await change();
+    } catch (err) {
+      state.error = err.message;
+    }
+    render();
+  };
+
+  document.getElementById('room-school')?.addEventListener('change', (e) =>
+    apply(async () => {
+      await saveRoomMeta({ project_id: Number(e.target.value) || null });
+      await notebook.refresh();
+    })
+  );
+
+  document.getElementById('room-scribe')?.addEventListener('change', (e) =>
+    apply(async () => {
+      const patch = { scribe_model_id: e.target.value || null };
+      const projectId = state.conversation.project_id;
+      if (projectId) {
+        await api(`/api/projects/${projectId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        });
+      } else {
+        await saveRoomMeta(patch);
+      }
+      await notebook.refresh();
+    })
+  );
+
+  document
+    .getElementById('btn-notebook')
+    ?.addEventListener('click', () => notebook.open());
+
+  document
+    .getElementById('btn-organon')
+    ?.addEventListener('click', () => organon.open());
+
+  paramsBody.querySelectorAll('[data-mcp]').forEach((input) => {
+    input.addEventListener('change', () =>
+      apply(() =>
+        saveRoomMeta({
+          mcp_servers: [
+            ...paramsBody.querySelectorAll('[data-mcp]:checked'),
+          ].map((box) => box.getAttribute('data-mcp')),
+        })
+      )
+    );
   });
 
   document.getElementById('btn-invite')?.addEventListener('click', () => {
@@ -1102,6 +1421,84 @@ function bindParams() {
   });
 }
 
+function scribeStatusText() {
+  const { scribe, memory } = state.notebook || {};
+  if (scribe?.running) return 'El escribano está escribiendo…';
+  if (scribe?.error) return `El escribano falló: ${scribe.error}`;
+  if (memory?.content) {
+    return `Última anotación: ${formatDate(memory.created_at)}.`;
+  }
+  return scribe?.model_id
+    ? 'Anotará cada ronda cuando la cierres.'
+    : 'Elige un modelo para que lleve la memoria. Cada ronda le cuesta una consulta.';
+}
+
+/** Only the line of text: a full render would steal focus while polling. */
+function paintScribeStatus() {
+  const line = document.getElementById('scribe-status');
+  if (line) line.textContent = scribeStatusText();
+}
+
+function scribeOptionsHtml() {
+  const current = state.notebook?.scribe.model_id || '';
+  const seated = state.mentors.map((m) => m.model_id);
+  const nameOf = (id) =>
+    state.modelsCache.find((m) => m.id === id)?.name || id;
+  const option = (id) =>
+    `<option value="${escapeHtml(id)}" ${id === current ? 'selected' : ''}>${escapeHtml(nameOf(id))}</option>`;
+  const first = [...new Set([current, ...seated].filter(Boolean))];
+  const rest = state.modelsCache
+    .map((m) => m.id)
+    .filter((id) => !first.includes(id));
+  return `<option value="">Sin escribano</option>
+    ${first.map(option).join('')}
+    ${rest.length ? `<optgroup label="Catálogo">${rest.map(option).join('')}</optgroup>` : ''}`;
+}
+
+function memoryParamsHtml(busy) {
+  const c = state.conversation;
+  const disabled = busy ? 'disabled' : '';
+  const servers = state.mcpServers;
+  return `
+    <label class="params-field">
+      Escuela
+      <select id="room-school" class="lang-select" ${disabled}>
+        <option value="">Sin escuela</option>
+        ${state.projects
+          .map(
+            (p) =>
+              `<option value="${p.id}" ${p.id === c.project_id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+          )
+          .join('')}
+      </select>
+    </label>
+    <div class="params-field">
+      <label class="params-field">
+        ${c.project_id ? 'Escribano de la escuela' : 'Escribano'}
+        <select id="room-scribe" class="lang-select" ${disabled}>${scribeOptionsHtml()}</select>
+      </label>
+      <p class="params-copy" id="scribe-status">${escapeHtml(scribeStatusText())}</p>
+      <button type="button" class="btn ghost btn-block" id="btn-notebook">Hypomnémata</button>
+    </div>
+    <div class="params-field">
+      Órganon
+      <p class="params-copy">Los instrumentos (MCP) que los sofistas de esta sala pueden consultar.</p>
+      ${state.mcpError ? `<p class="error">${escapeHtml(state.mcpError)}</p>` : ''}
+      ${servers
+        .map(
+          ({ name }) => `
+        <label class="params-check">
+          <input type="checkbox" data-mcp="${escapeHtml(name)}" ${
+            c.mcp_servers.includes(name) ? 'checked' : ''
+          } ${disabled} />
+          ${escapeHtml(name)}
+        </label>`
+        )
+        .join('')}
+      <button type="button" class="btn ghost btn-block" id="btn-organon">Configurar</button>
+    </div>`;
+}
+
 function renderParams(hasPending) {
   const c = state.conversation;
   const busy = state.loading;
@@ -1110,7 +1507,7 @@ function renderParams(hasPending) {
   const viewingDiscarded = tab === 'discarded';
   const discardedCopy = viewingDiscarded
     ? 'Estás viendo las opiniones que no entraron al hilo. Vuelve cuando quieras seguir la conversación.'
-    : 'Las opiniones que no elegiste quedan aparte. Ábrelas para revisarlas sin mezclarlas con el hilo.';
+    : 'El río del olvido. Aquí quedan las opiniones que no elegiste: tú puedes leerlas, los sofistas ya no las recuerdan.';
   const discardedLabel = viewingDiscarded
     ? 'Volver'
     : `Ver descartadas${discarded.length ? ` (${discarded.length})` : ''}`;
@@ -1136,7 +1533,11 @@ function renderParams(hasPending) {
                   ${ICON_TRASH}
                 </button>
               </div>
-              <span class="chip-model">${escapeHtml(selectedModelCaption(m))}</span>
+              <span class="chip-model">${escapeHtml(
+                [selectedModelCaption(m), modelLimits(modelForMentor(m))]
+                  .filter(Boolean)
+                  .join(' · ')
+              )}</span>
               ${effortControlHtml(m, busy)}
             </div>`
             )
@@ -1174,7 +1575,10 @@ function renderParams(hasPending) {
       hasPending || busy ? 'disabled' : ''
     }>Modelos</button>
     <hr class="params-rule" />
+    ${memoryParamsHtml(busy)}
+    <hr class="params-rule" />
     <div class="params-field">
+      Lete
       <p class="params-copy">${discardedCopy}</p>
       <button type="button" class="btn ghost btn-block ${
         viewingDiscarded ? 'is-on' : ''
@@ -1205,6 +1609,25 @@ function renderEmptyLanding() {
   bindComposer();
 }
 
+function toolTraceHtml(candidate) {
+  if (!candidate.tool_trace?.length) return '';
+  const used = candidate.tool_trace.map(
+    ({ server, tool, ok }) =>
+      `${server ? `${server}, ` : ''}${tool}${ok ? '' : ' (falló)'}`
+  );
+  return `<p class="tool-trace">Consultó: ${escapeHtml([...new Set(used)].join(' · '))}</p>`;
+}
+
+function messageImagesHtml(msg) {
+  if (!msg.attachments?.length) return '';
+  return `<div class="msg-images">${msg.attachments
+    .map((image) => {
+      const src = `/api/conversations/${msg.conversation_id}/attachments/${image.id}`;
+      return `<a href="${src}" target="_blank" rel="noopener"><img src="${src}" alt="${escapeHtml(image.name)}" /></a>`;
+    })
+    .join('')}</div>`;
+}
+
 function councilHtml(round, hasPending) {
   if (!round.length) return '';
   const activeId =
@@ -1229,6 +1652,7 @@ function councilHtml(round, hasPending) {
           )
           .join('')}
       </div>
+      ${toolTraceHtml(active)}
       <div class="draft-body md">${renderMarkdown(active.content)}</div>
       <div class="council-actions">
         ${
@@ -1371,6 +1795,7 @@ function bindCouncil(c) {
       state.roundCandidates = [];
       state.pendingCandidates = [];
       state.discardedCandidates = data.discardedCandidates || [];
+      notebook.refresh();
     } catch (err) {
       state.error = err.message;
     } finally {
@@ -1394,7 +1819,8 @@ function renderRoomView() {
       const cls = msg.role === 'user' ? 'user' : 'mentor';
       return `<article class="msg ${cls}">
         <div class="who">${escapeHtml(who)}</div>
-        <div class="body md">${renderMarkdown(msg.content)}</div>
+        ${messageImagesHtml(msg)}
+        ${msg.content ? `<div class="body md">${renderMarkdown(msg.content)}</div>` : ''}
       </article>`;
     })
     .join('');
@@ -1506,7 +1932,7 @@ window.addEventListener('hashchange', async () => {
 async function boot() {
   try {
     const ok = await refreshKeyStatus();
-    await loadConversations();
+    await Promise.all([loadConversations(), loadProjects(), organon.load()]);
     if (!ok) {
       openKeyDialog({ required: true });
     }

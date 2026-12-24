@@ -1,109 +1,133 @@
 ![Grabado en blanco y negro: siete filósofos griegos discuten alrededor de una mesa de piedra. Debajo, el nombre σοφισταί.](docs/banner.webp)
 
-# Sophistaí
+<h1 align="center">Sophistaí</h1>
 
-Consejo local de mentores vía [OpenRouter](https://openrouter.ai). Varios modelos escuchan la misma conversación, responden en paralelo, y **tú eliges** qué opinión entra al historial.
+<p align="center">
+  Varias IA responden a tu pregunta. Tú decides quién habló.
+</p>
 
-## Requisitos
+<p align="center">
+  <a href="#empezar">Empezar</a> ·
+  <a href="#cómo-funciona">Cómo funciona</a> ·
+  <a href="#qué-más-hace">Qué más hace</a> ·
+  <a href="#privacidad-y-costos">Privacidad y costos</a> ·
+  <a href="#contribuir">Contribuir</a>
+</p>
 
-- Node.js 22+
-- Una API key de OpenRouter
+Sophistaí sienta a la misma mesa hasta ocho modelos de [OpenRouter](https://openrouter.ai). Cada uno lleva el nombre de un **sofista** griego y responde por su cuenta, sin oír a los demás. Lees las opiniones, eliges las que valen la pena y la conversación sigue desde ahí.
 
-## Arranque
+Es una aplicación web que corre en tu máquina, con tu propia API key.
+
+## Empezar
+
+Necesitas [Node.js](https://nodejs.org) 22 o superior y una [API key de OpenRouter](https://openrouter.ai/keys).
 
 ```bash
+git clone https://github.com/Claviata/sophistai.git
+cd sophistai
 npm install
 npm start
 ```
 
-Abre [http://127.0.0.1:3847](http://127.0.0.1:3847). La sala abierta queda en la URL (`#/c/3`) para que un refresh no te saque del hilo.
+Abre [http://127.0.0.1:3847](http://127.0.0.1:3847) y pega tu API key cuando te la pida. Después:
 
-La primera vez la UI te pide la API key y la escribe en un archivo `.env` del proyecto (`OPENROUTER_API_KEY=...`) con permisos `0600`. También puedes crear `.env` a mano a partir de `.env.example`.
+1. **Crea una sala** y elige los modelos. El catálogo muestra el precio de cada uno por millón de tokens.
+2. **Pregunta.** Todos responden a la vez y cada opinión aparece en cuanto llega.
+3. **Elige** una o varias opiniones y pulsa **Continuar**.
 
-La key **no** se guarda en SQLite. El servidor escucha por defecto solo en `127.0.0.1` (`HOST` en `.env` para cambiarlo). Si `HOST` no es loopback, hay que definir `SOPHISTAI_ALLOW_REMOTE=1`.
+El botón de ayuda, abajo a la izquierda, abre **Isagogé**, una guía paso a paso.
 
-## Uso
+## Cómo funciona
 
-1. Crea una sala y elige idioma de la conversación (español o inglés).
-2. **Elegir modelos**: modal con el catálogo de OpenRouter y checkboxes.
-3. Cada modelo se sienta con el nombre de un sofista griego. Puedes cambiarlo, pero evita nombres de modelos o empresas: cada uno cree ser la única IA de la mesa y los demás leen ese nombre.
-4. Escribe: todos los mentores responden en paralelo (candidatas).
-5. Selecciona **una o varias** opiniones; cada elegida entra al hilo. **Continuar sin elegir más** manda el resto al **Lete**, el río del olvido: tú puedes releerlas, los sofistas ya no las recuerdan.
+Imagina a cuatro personas en una mesa. Preguntas algo y una se adelanta; las otras tres no llegan a opinar, pero la oyeron. Eso ocurre cuando eliges una sola opinión: para la mesa, solo habló esa persona.
 
-Los system prompts de los mentores están siempre en **inglés**; dentro se indica `Respond in Spanish.` o `Respond in English.` según el idioma de la sala.
+| En la siguiente pregunta | Quién lo recuerda |
+| --- | --- |
+| Lo que preguntaste | Todos |
+| Lo que elegiste | Todos |
+| Lo que descartaste | Nadie, ni siquiera quien lo dijo |
+
+Lo descartado va al **Lete**, el río del olvido. Tú puedes releerlo; los sofistas no.
+
+Cada sofista cree ser la única IA de la mesa, así que valora las ideas de los demás como las de una persona. Si le cambias el nombre, evita los de modelos o empresas: los demás lo leen.
+
+## Qué más hace
+
+### Parámetros de la sala
+
+Elige el idioma de la conversación, español o inglés, y cuánto piensa cada modelo que lo permita. Puedes invitar a otros sofistas o quitar alguno sin perder el hilo.
 
 ### Imágenes
 
-Adjunta, pega o arrastra hasta 4 imágenes por mensaje (PNG, JPEG, WebP o GIF, 8 MB cada una). Los modelos sin visión solo reciben el aviso de que hay una imagen. En cada turno viajan las 12 más recientes de la sala.
+Adjunta, pega o arrastra hasta 4 por mensaje: PNG, JPEG, WebP o GIF, de 8 MB como máximo. Los modelos sin visión solo reciben el aviso de que hay una imagen.
 
 ### Escuelas
 
-Un proyecto que reúne varias salas, como la Academia o el Liceo. Sus salas comparten instrucciones y memoria. Al eliminar una escuela, sus salas se conservan.
+Reúnen las salas de un mismo proyecto, como la Academia o el Liceo. Sus salas comparten instrucciones y notas. Si eliminas una escuela, las salas se conservan y sus notas pasan a la papelera.
 
-### Hypomnémata: la memoria
+### Hypomnémata: las notas
 
-Los antiguos llamaban así a sus cuadernos de notas. Elige un modelo como **escribano** y, cada vez que se cierra una ronda, tomará notas en archivos Markdown enlazados entre sí con `[[Título]]`, al estilo de Obsidian: una por persona, decisión o asunto. Hay una carpeta por escuela, o por sala si no tiene escuela.
+Así llamaban los antiguos a sus cuadernos. Nombra a un modelo **escribano** y, al cerrar cada ronda, anotará lo importante en archivos Markdown enlazados con `[[Título]]`, uno por persona, decisión o asunto.
 
-- Las notas no viajan en cada ronda. Los sofistas las buscan y abren solo cuando las necesitan, y la opinión indica cuáles consultaron. Los modelos que no usan herramientas no pueden consultarlas.
-- El escribano solo lee lo que entró al hilo, nunca lo descartado.
-- Son archivos normales en `data/notas/`: puedes abrir esa carpeta con Obsidian y editarlos. Se leen los `.md` de la carpeta de cada escuela, no los de subcarpetas.
-- Se conservan las últimas 50 versiones de cada nota. Lo que eliminas pasa a `data/notas/.trash`.
-- Todas juntas se descargan como `AGENTS.md`.
+- Son archivos normales en `data/notas/`, que puedes abrir y editar con [Obsidian](https://obsidian.md).
+- El escribano solo lee lo que elegiste, nunca lo descartado.
+- Los sofistas consultan las notas solo cuando las necesitan, y la opinión indica cuáles leyeron. El modelo tiene que admitir herramientas.
+- Se guardan las últimas 50 versiones de cada nota. Lo eliminado pasa a `data/notas/.trash`.
+- Puedes descargarlas todas juntas como `AGENTS.md`.
 
 ### Órganon: herramientas MCP
 
-Conecta servidores [MCP](https://modelcontextprotocol.io) remotos (URL) o locales (comando) y actívalos sala por sala. Los sofistas los consultan antes de opinar; al hilo solo entra su respuesta.
+Conecta servidores [MCP](https://modelcontextprotocol.io) y actívalos sala por sala para que los sofistas consulten datos antes de opinar.
 
-- Por defecto solo se ofrecen las herramientas que el servidor declara de solo lectura. Si marcas otras, cada sofista puede ejecutarlas por su cuenta, incluso si luego descartas su opinión.
-- La configuración vive en `data/mcp.json`, con el formato `mcpServers` habitual. `${NOMBRE}` lee una variable de `.env`.
-- Un servidor local es un programa que corre en tu máquina con tus permisos: añade solo los que conozcas.
-- Los servidores que exigen iniciar sesión con OAuth aún no están soportados; sí los que aceptan una cabecera `Authorization`.
+- Por defecto solo se ofrecen las herramientas que el servidor declara de solo lectura. Si activas otras, un sofista puede ejecutarlas aunque luego descartes su opinión.
+- Un servidor local es un programa que corre con tus permisos: añade solo los que conozcas.
+- Se configuran en la app o en `data/mcp.json`, con el formato `mcpServers` habitual. `${NOMBRE}` lee una variable de `.env`.
+- Admite servidores con cabecera `Authorization`. El inicio de sesión con OAuth aún no está soportado.
 
-## La ronda
+## Privacidad y costos
 
-Elegir es decidir quién habló en la mesa. Si de cuatro sofistas eliges a uno, es como si se hubiera adelantado: los otros tres no opinaron, pero lo oyeron. En la siguiente pregunta todos recuerdan lo que preguntaste y lo que elegiste, y nadie lo descartado, ni siquiera quien lo dijo.
+**Qué se queda en tu máquina.** Las salas y las imágenes se guardan en SQLite, y las notas en archivos, todo dentro de `data/`. La API key va en `.env`. Git ignora ambos.
 
-Cada opinión aparece en cuanto llega y ya se puede leer y elegir. **Continuar** espera a que respondan todos. Si cierras o recargas la página a mitad de ronda, las opiniones se guardan igual.
+**Qué sale de ella.** Tus mensajes, las imágenes y lo que consulten los sofistas viajan a OpenRouter y al proveedor de cada modelo. Los servidores MCP remotos reciben las consultas que se les hagan.
 
-## Ayuda
+**Qué pagas.** Sophistaí es gratis; OpenRouter te cobra por uso.
 
-El botón de ayuda, abajo a la izquierda, abre **Isagogé**: una guía de nueve pasos sobre cómo se usa todo esto.
+- Cada pregunta cuesta una respuesta por sofista. Las consultas a notas o herramientas añaden llamadas.
+- El escribano, si lo activas, hace una consulta por ronda cerrada.
+- La conversación viaja entera en cada ronda, con sus 12 imágenes más recientes. Lo ya enviado puede leerse de la caché del proveedor, mucho más barata, si la ronda anterior es reciente.
 
-## Costos
+## Configuración
 
-- Listar modelos (`GET /api/v1/models`) es gratis.
-- Generar respuestas (chat completions) consume créditos según el modelo.
-- El escribano hace una consulta por ronda cerrada.
-- La conversación viaja entera en cada ronda, pero lo que ya se envió se lee de la caché del proveedor, mucho más barata, si la ronda anterior es reciente. En los modelos Claude, que hay que pedírselo, se guarda una hora; en los demás decide el proveedor.
-- Las imágenes se reenvían en cada turno a cada sofista, y cada consulta a una herramienta o a las notas añade otra llamada al modelo.
+Todo es opcional salvo la API key, que la app escribe por ti. Copia `.env.example` como `.env` para cambiar el resto.
 
-## Datos
+| Variable | Por defecto | Para qué |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | | Tu API key de OpenRouter |
+| `PORT` | `3847` | Puerto del servidor |
+| `HOST` | `127.0.0.1` | Dirección en la que escucha |
+| `SOPHISTAI_ALLOW_REMOTE` | `0` | Permite un `HOST` accesible desde la red |
+| `SOPHISTAI_DEBUG` | `0` | Registra cada interacción en `data/logs/` |
 
-- SQLite en `data/sophistai.sqlite` (gitignored), imágenes incluidas.
-- Notas en `data/notas/` (gitignored).
-- Servidores MCP en `data/mcp.json` (gitignored, permisos `0600`).
-- Puerto por defecto: `3847` (`PORT` en `.env`).
+> [!WARNING]
+> Sophistaí no tiene cuentas ni contraseñas. Si lo abres a la red, cualquiera que llegue al puerto podrá leer tus salas y gastar tu saldo.
 
-## Debug
+Con el modo debug, los registros incluyen el texto completo de las conversaciones, los tokens y el costo de cada respuesta. Las API keys se ocultan.
 
-Pon `SOPHISTAI_DEBUG=1` en `.env` y reinicia. Con eso se registra cada interacción:
+## Contribuir
 
-- Consola: líneas `[sophistai:debug] …`
-- `data/logs/app.jsonl` — todo el servidor
-- `data/logs/conversation-{id}.jsonl` — eventos de esa sala (mensajes, requests a mentores, respuestas, selección, errores). Cada respuesta anota en `usage` los tokens, los leídos de caché y el costo
+Las ideas, los errores y los pull requests son bienvenidos.
 
-Las API keys se redactan en los logs. `/api/health` incluye `"debug": true|false`.
+```bash
+npm run dev   # recarga el servidor y la interfaz al guardar
+npm test      # ejecuta los tests, sin gastar saldo
+```
 
-Con debug activo, los JSONL pueden contener el texto completo de la conversación en disco: úsalo solo en local.
+- Para un error o una propuesta, abre un [issue](https://github.com/Claviata/sophistai/issues). Si el cambio es grande, conversémoslo ahí antes de escribir código.
+- Haz pull requests pequeños, sobre una sola cosa, y añade un test si cambias el comportamiento del servidor.
+- Si encuentras un fallo de seguridad, no abras un issue: [repórtalo en privado](https://github.com/Claviata/sophistai/security/advisories/new).
 
-## Scripts
-
-| Comando     | Descripción              |
-| ----------- | ------------------------ |
-| `npm start` | Servidor Express (sin live reload) |
-| `npm run dev` | Servidor con `--watch` en `server/` y live reload de HTML/CSS/JS en `public/` |
-| `npm test` | Tests de la máquina de estado SQLite, las salas, el escribano, MCP y `.env` |
+El servidor usa Express y SQLite; la interfaz es HTML, CSS y JavaScript, sin framework ni compilación.
 
 ## Licencia
 
-[MIT](LICENSE) © [Claviata](https://github.com/Claviata)
+[MIT](LICENSE) © [Claviata](https://github.com/Claviata). La tipografía [Carlito](https://fonts.google.com/specimen/Carlito) se distribuye con la licencia SIL Open Font License.

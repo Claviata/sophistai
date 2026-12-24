@@ -1,7 +1,7 @@
 {
   "name": "sophistai",
   "version": "0.1.0",
-  "description": "Consejo local de mentores vía OpenRouter",
+  "description": "Una mesa, varias voces: varios modelos de OpenRouter responden y tú eliges",
   "license": "MIT",
   "repository": {
     "type": "git",

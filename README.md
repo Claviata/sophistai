@@ -1,3 +1,5 @@
+![Grabado en blanco y negro: siete filósofos griegos discuten alrededor de una mesa de piedra. Debajo, el nombre σοφισταί.](docs/banner.webp)
+
 # Sophistaí
 
 Consejo local de mentores vía [OpenRouter](https://openrouter.ai). Varios modelos escuchan la misma conversación, responden en paralelo, y **tú eliges** qué opinión entra al historial.
